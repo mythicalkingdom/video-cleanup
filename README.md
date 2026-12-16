@@ -1,0 +1,148 @@
+# Strip ads
+
+Two small Python programs that remove advertisements from downloaded video files
+**without re-encoding the whole video**, so it is fast (a few seconds per file) and
+there is no quality loss except for a fraction of a second next to each cut.
+
+| File | What it is |
+|---|---|
+| `strip_ads.py` | Command-line tool (also the engine used by the GUI) |
+| `strip_ads_gui.py` | Tk window for building a batch of files/folders and running it in the background |
+
+## Requirements
+
+- Python 3.9 or newer (tested on 3.13). The GUI needs Tk (`python3-tk` on Debian/Ubuntu).
+- **FFmpeg**, which includes `ffprobe`, on your `PATH`, built with the `libx264` encoder
+  (most builds are).
+  - Debian/Ubuntu: `sudo apt install ffmpeg`
+  - macOS: `brew install ffmpeg`
+  - Windows: `winget install ffmpeg`
+
+If FFmpeg is missing, both programs tell you so and how to install it.
+
+## How it works
+
+The sources this was written for (Tubi downloads) mark each ad break as an MP4 **chapter
+titled "Advertisement"**. The script reads the chapters and keeps everything else:
+
+1. Video and audio are cut separately, so each is cut exactly where it should be.
+2. Almost everything is **stream-copied** (no re-encoding).
+3. A cut rarely falls on a keyframe, so the short stretch (normally well under a second)
+   between each cut and the nearest keyframe is **re-encoded** (H.264, CRF 14, same
+   profile/level/pixel format as the source). This makes the cuts frame-exact.
+4. The pieces keep their original timestamps, shifted back by the length of the ads
+   removed before them, so audio and video stay in sync.
+
+The output is a new `.mp4`. Your original is never modified.
+
+Files are only changed if they contain an advertisement chapter (or you ask for
+`--skip-start` / `--skip-end`). Otherwise they are skipped with a message.
+
+### Output names
+
+`<name> (no ads).mp4`, or `<name> (trimmed).mp4` when no ad was removed (only a
+start/end skip). An existing file is **never overwritten**: a number is added instead,
+for example `<name> (no ads) (1).mp4`.
+
+### What is not carried over
+
+Chapter markers, cover art and other metadata are dropped. Subtitles are dropped unless
+you ask for them (see `--subtitles`).
+
+## Command line
+
+```
+./strip_ads.py INPUT [INPUT ...] [options]
+```
+
+Run with no arguments to print the full help.
+
+`INPUT` is a video file, or a folder. A folder means the video files directly inside it
+(`.mp4`, `.m4v`, `.mov`, `.mkv`); add `-r` to include subfolders. Files this program
+produced earlier (names ending in `(no ads)`, `(trimmed)`, or those plus a number) are
+skipped.
+
+| Option | Meaning |
+|---|---|
+| `-o`, `--output-dir DIR` | Write results to `DIR` (created if needed). Default: beside each input. With `-r`, the subfolder layout is mirrored under `DIR`. |
+| `-r`, `--recursive` | Also process video files in subfolders of any folder given. |
+| `--subtitles` | Carry text subtitles into the output, re-timed to match the cuts. |
+| `--skip-start SEC` | Drop the first ~`SEC` seconds (e.g. a banner), cutting at the **nearest keyframe**. |
+| `--skip-end SEC` | Drop the last ~`SEC` seconds, cutting at the nearest keyframe. |
+| `--keyframe-cuts` | Never re-encode. Ad cuts then land on keyframes, so up to about a second of ad may remain at a cut. Fastest. |
+| `-p`, `--pattern REGEX` | Case-insensitive regex for ad chapter titles. Default matches `ad`, `ads`, `advert`, `advertisement`, `advertising` (the whole title). |
+| `-n`, `--dry-run` | Show what would be kept; write nothing. |
+
+Examples:
+
+```
+./strip_ads.py episode.mp4                         # result next to the original
+./strip_ads.py ~/Downloads/shows -r -o ~/Videos/clean
+./strip_ads.py episode.mp4 --skip-start 4 --skip-end 6 --subtitles
+./strip_ads.py -n episode.mp4                      # preview only
+./strip_ads.py episode.mp4 --keyframe-cuts         # no re-encoding at all
+./strip_ads.py episode.mp4 -p 'ad|sponsor'         # other chapter titles
+```
+
+Exit status is 0 if every file succeeded, 1 otherwise. A failed file prints a readable
+error and leaves no partial output behind; the rest of the batch still runs.
+
+### Notes on the skip options
+
+- `--skip-start` / `--skip-end` work on files that have no ad chapters too.
+- The end is measured from where the content ends (the last chapter's end, or the
+  file's duration if there are no chapters).
+- If no keyframe is found near the target, the skip is ignored with a message.
+
+### Notes on sources
+
+- **Tubi** and **ABC** downloads mark ad breaks with "Advertisement" chapters and work
+  as described above. (In testing, the removed time matched the file's own `AdDuration`
+  tag.)
+- **ABC downloads are screen captures of ABC's web player.** The movie sits in a 4:3
+  window, and the page's logo, search/menu icons and title bar stay visible in the side
+  margins for the whole video. This program cannot remove that: it would need cropping,
+  which means re-encoding the entire video.
+- ABC files also open with about 5 seconds of black web page before the first ad. After
+  the ads are removed the result still starts with it. `--skip-start 5` drops it
+  completely (the nearest keyframe to 5 s is at 5.07 s, just past the end of that
+  chapter); `--skip-start 4` leaves about a second of black. Check a file's first
+  keyframes with `ffprobe` if the timing differs.
+- **The Roku Channel** files tested had no chapters and no ads, so they are skipped.
+
+## GUI
+
+```
+python3 strip_ads_gui.py
+```
+
+1. Set the **options** you want in the top panel: keyframe cuts, skip start / skip end
+   (tick the box and enter seconds), include subtitles, include subfolders.
+2. Click **Add files…** or **Add folder…**. The chosen items are added to the batch list
+   **with a snapshot of those options**, so different items can have different options.
+   Folders are expanded into individual files when added.
+3. Optionally choose an **output folder**. Leave it empty to save next to the originals.
+4. Click **Start**. The batch runs in a background thread; each row shows Running, Done,
+   Skipped or Failed, with a progress bar and a log underneath. **Stop after current
+   file** finishes the file in progress and cancels the rest.
+
+The window remembers the last input folder, the output folder and the start/end seconds
+in `~/.strip_ads_gui.json`. The option checkboxes always start unchecked.
+Files in the list that failed or were cancelled run again on the next Start.
+
+## Limitations
+
+- **Ad detection relies on chapter markers.** Tubi-style files work. Files with no
+  chapters are skipped. In testing, Tubi and ABC files worked, while four files from
+  The Roku Channel had no chapters and no ads, so nothing was done to them. Their `HasAdvertisements` metadata tag is
+  not reliable, so it is not used. Other sources may need a different `--pattern` or
+  support that doesn't exist yet.
+- **Exact cuts need H.264 video.** Other codecs fall back to keyframe cuts, with a
+  warning.
+- **Subtitles:** only text tracks (for example `mov_text`, SRT, WebVTT) are carried
+  over; bitmap subtitles are not. Styling tags are simplified.
+- **Timing precision:** video cuts are frame-exact. Audio is copied, so it is cut on
+  audio-frame boundaries (about 21 ms), which is not noticeable. Sync was checked from
+  timestamps on Tubi-style H.264/AAC files and by listening to two of them; if you hit a
+  file where audio and video drift, please keep it as a test case.
+- The output is always `.mp4`.
