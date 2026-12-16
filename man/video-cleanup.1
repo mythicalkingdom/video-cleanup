@@ -57,6 +57,16 @@ The default is 18 for a whole H.264 video, 22 for H.265, and 14 next to cuts.
 The output folder is set under the list.
 When it is empty each result is saved next to its original.
 Existing files are never overwritten; a number is added to the name.
+.SS When the batch finishes
+Two checkboxes under the Start button apply to the program, not to the items in the batch,
+and can be ticked while it runs.
+.B Play a chime
+plays a short sound when the batch ends.
+.B Quit the program
+closes the window a moment later, but only if no file failed, so that the error messages
+are not lost.
+Neither happens if the batch was stopped by hand.
+Both settings are remembered.
 .SH FILES
 .TP
 .I ~/.video_cleanup_gui.json

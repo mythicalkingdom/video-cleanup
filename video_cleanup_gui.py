@@ -6,14 +6,19 @@ The look (white panels, dark-red flat buttons, navy headings, thin auto-hiding
 scrollbars, clam theme) follows the mk_ssh project.
 """
 import json
+import math
 import os
 import platform
 import queue
 import re
+import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import tkinter as tk
+import wave
 from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -31,7 +36,7 @@ def default_settings_path():
 SETTINGS_FILE = default_settings_path()
 LEGACY_SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"     # from before the rename
 SIDES = ("left", "right", "top", "bottom")
-DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720",
+DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720", "chime": False, "quit_after": False,
             **{f"crop_{side}": "0" for side in SIDES}}
 FILETYPES = [("Video files", "*.mp4 *.m4v *.mov *.mkv"), ("All files", "*.*")]
 PENDING = ("Queued", "Cancelled")           # statuses (or prefixes) that Start will run
@@ -71,6 +76,52 @@ def load_settings():
         return {**DEFAULTS, **{k: str(v) for k, v in data.items() if k in DEFAULTS}}
     except (OSError, ValueError):
         return dict(DEFAULTS)
+
+
+def make_chime(path):
+    """Write a short two-note chime (a WAV file) so no system sound files are needed."""
+    rate, frames = 22050, bytearray()
+    for freq, length in ((880.0, 0.20), (1318.5, 0.55)):
+        n = int(rate * length)
+        for i in range(n):
+            decay = math.exp(-4.5 * i / n)
+            attack = min(1.0, i / (rate * 0.01))
+            frames += struct.pack("<h", int(9000 * attack * decay
+                                            * math.sin(2 * math.pi * freq * i / rate)))
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+
+
+_chime_file = None
+
+
+def play_chime(root):
+    """Play the chime without blocking; falls back to the terminal bell. Returns True if a
+    sound was started."""
+    global _chime_file
+    try:
+        if _chime_file is None or not Path(_chime_file).exists():
+            _chime_file = Path(tempfile.gettempdir()) / "video_cleanup_chime.wav"
+            make_chime(_chime_file)
+        path = str(_chime_file)
+        if sys.platform == "win32":
+            import winsound
+            winsound.PlaySound(path, winsound.SND_FILENAME | winsound.SND_ASYNC)
+            return True
+        players = ([["afplay"]] if sys.platform == "darwin"
+                   else [["paplay"], ["pw-play"], ["aplay", "-q"]])
+        for cmd in players:
+            if shutil.which(cmd[0]):
+                subprocess.Popen([*cmd, path], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True
+    except Exception:
+        pass
+    root.bell()
+    return False
 
 
 class ThinScrollbar(tk.Canvas):
@@ -225,6 +276,8 @@ class App:
         self.v_auto = tk.BooleanVar(value=False)
         self.v_crop_on = tk.BooleanVar(value=False)
         self.v_crop = {side: tk.StringVar(value=self.settings[f"crop_{side}"]) for side in SIDES}
+        self.v_chime = tk.BooleanVar(value=bool(self.settings["chime"]))
+        self.v_quit_after = tk.BooleanVar(value=bool(self.settings["quit_after"]))
         self.v_subs = tk.BooleanVar(value=False)
         self.v_recursive = tk.BooleanVar(value=False)
         self.v_output = tk.StringVar(value=self.settings["output_dir"])
@@ -438,6 +491,14 @@ class App:
         self.lbl_summary = tk.Label(run, textvariable=self.v_summary, font=(ui, 11),
                                     fg=PRIMARY, bg="white", anchor="w")
         self.lbl_summary.pack(side=tk.LEFT, padx=16)
+        after = tk.Frame(main, bg="white")
+        after.pack(fill=tk.X, pady=(6, 6))
+        tk.Label(after, text="When the batch finishes:", font=(ui, 10), fg=MUTED,
+                 bg="white").pack(side=tk.LEFT, padx=(0, 10))
+        ttk.Checkbutton(after, text="Play a chime", variable=self.v_chime).pack(
+            side=tk.LEFT, padx=(0, 16))
+        ttk.Checkbutton(after, text="Quit the program (only if nothing failed)",
+                        variable=self.v_quit_after).pack(side=tk.LEFT)
         self.progress = ttk.Progressbar(main, mode="determinate",
                                         style="Red.Horizontal.TProgressbar")
         self.progress.pack(fill=tk.X)
@@ -511,6 +572,8 @@ class App:
         self.settings["skip_start"] = self.v_start.get().strip() or DEFAULTS["skip_start"]
         self.settings["skip_end"] = self.v_end.get().strip() or DEFAULTS["skip_end"]
         self.settings["quality"] = self.v_quality.get().strip() or DEFAULTS["quality"]
+        self.settings["chime"] = bool(self.v_chime.get())
+        self.settings["quit_after"] = bool(self.v_quit_after.get())
         self.settings["codec"] = self.v_codec.get()
         self.settings["preset"] = self.v_preset.get()
         self.settings["max_height"] = self.v_maxh.get().strip() or DEFAULTS["max_height"]
@@ -838,8 +901,16 @@ class App:
                 f"{c['failed']} failed")
         self.set_summary(text, RED if c["failed"] else GREEN)
         self.log_line(text)
-        if self.quit_when_done:
+        if self.quit_when_done:                  # the user chose to quit while it ran
             self.root.destroy()
+            return
+        if self.stop_event.is_set():             # stopped by hand: they are here
+            return
+        chimed = self.v_chime.get() and play_chime(self.root) is not None
+        if self.v_quit_after.get() and not c["failed"]:
+            self.save_settings()
+            # leave time for the chime to be heard before the window goes away
+            self.root.after(2200 if chimed else 0, self.root.destroy)
 
     def on_close(self):
         self.save_settings()

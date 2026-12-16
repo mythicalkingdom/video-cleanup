@@ -233,6 +233,13 @@ python3 video_cleanup_gui.py
 4. Click **Start**. The batch runs in a background thread; each row shows Running, Done,
    Skipped or Failed, with a progress bar and a log underneath. **Stop after current
    file** finishes the file in progress and cancels the rest.
+5. To leave it running unattended, tick **Play a chime** and/or **Quit the program** under
+   the Start button. They belong to the program, not to the items in the batch, and you
+   can tick them while it runs. The chime plays when the batch ends (a short two-note sound
+   made by the program, played with the system's own player). Quit closes the window a
+   couple of seconds later, but only if nothing failed, so you don't lose the error
+   messages; neither happens if you stopped the batch yourself. Both choices are
+   remembered.
 
 The window remembers the last input folder, the output folder and the start/end seconds
 in `~/.video_cleanup_gui.json` (on Windows: `%APPDATA%\\Video Cleanup\\settings.json`). The
