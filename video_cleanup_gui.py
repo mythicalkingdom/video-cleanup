@@ -19,7 +19,7 @@ import tempfile
 import threading
 import tkinter as tk
 import wave
-from dataclasses import replace
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
@@ -34,6 +34,9 @@ def default_settings_path():
 
 
 SETTINGS_FILE = default_settings_path()
+# the unfinished batch list, kept between sessions (next to the settings)
+BATCH_FILE = (SETTINGS_FILE.with_name("batch.json") if sys.platform == "win32"
+              else Path.home() / ".video_cleanup_batch.json")
 LEGACY_SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"     # from before the rename
 SIDES = ("left", "right", "top", "bottom")
 DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720", "chime": False, "quit_after": False,
@@ -287,6 +290,7 @@ class App:
         self.build_styles()
         self.build_ui()
         self.check_tools()
+        self.restore_batch()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(100, self.poll)
 
@@ -700,6 +704,62 @@ class App:
             parts.append("subfolders")
         return ", ".join(parts)
 
+    # ------------------------------------------------------------ saved batch
+
+    def save_batch(self):
+        """Write the items that are not finished (waiting, cancelled, failed, or running
+        when the program stopped) so they come back next time. Finished ones are not kept."""
+        entries = []
+        for iid, item in self.items.items():
+            status = self.tree.set(iid, "status")
+            if status.startswith(("Done", "Skipped")):
+                continue
+            entries.append({"src": str(item["src"]), "rel": str(item["rel"]),
+                            "opts": asdict(item["opts"]),
+                            "desc": self.tree.set(iid, "options"),
+                            "status": status if status.startswith("Failed") else "Queued"})
+        try:
+            if not entries:
+                BATCH_FILE.unlink(missing_ok=True)
+                return
+            BATCH_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = BATCH_FILE.with_name(BATCH_FILE.name + ".tmp")
+            tmp.write_text(json.dumps({"version": 1, "items": entries}, indent=1),
+                           encoding="utf-8")
+            os.replace(tmp, BATCH_FILE)            # never leave a half-written list
+        except OSError:
+            pass
+
+    def restore_batch(self):
+        try:
+            data = json.loads(BATCH_FILE.read_text(encoding="utf-8"))
+            entries = data["items"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        known = {f.name for f in fields(video_cleanup.Options)}
+        restored = missing = 0
+        for e in entries:
+            try:
+                src = Path(e["src"])
+                if not src.is_file():
+                    missing += 1
+                    continue
+                opts = video_cleanup.Options(**{k: v for k, v in e["opts"].items() if k in known})
+                failed = str(e.get("status", "")).startswith("Failed")
+                iid = self.tree.insert("", "end", values=(
+                    src.name, str(e.get("desc", "")), e["status"] if failed else "Queued"),
+                    tags=("failed",) if failed else ())
+                self.items[iid] = {"src": src, "rel": Path(e.get("rel", ".")), "opts": opts}
+                restored += 1
+            except (KeyError, TypeError, ValueError):
+                missing += 1
+        if restored or missing:
+            self.log_line(f"Restored {restored} unfinished file(s) from last time"
+                          + (f"; {missing} no longer exist or could not be read" if missing
+                             else ""))
+        self.update_summary()
+        self.save_batch()
+
     def add_paths(self, paths):
         opts = self.current_options()
         if opts is None:
@@ -722,6 +782,7 @@ class App:
         self.log_line(f"Added {added} file(s)" + (f" ({len(found) - added} already queued)"
                                                   if added < len(found) else ""))
         self.update_summary()
+        self.save_batch()
 
     def open_preview(self):
         """Crop preview: a frame of a video with the crop outlined; fills in the crop fields."""
@@ -780,12 +841,14 @@ class App:
             self.tree.delete(iid)
             self.items.pop(iid, None)
         self.update_summary()
+        self.save_batch()
 
     def clear_all(self):
         for iid in list(self.items):
             self.tree.delete(iid)
         self.items.clear()
         self.update_summary()
+        self.save_batch()
 
     def update_summary(self):
         pending = sum(1 for iid in self.items if self.is_pending(iid))
@@ -884,6 +947,7 @@ class App:
                         self.tree.item(iid, tags=(kind,) if kind else ())
                     if kind:
                         self.counts[kind] += 1
+                        self.save_batch()                # a finished file is not kept
                         done = sum(self.counts.values())
                         self.progress.configure(value=done)
                         self.set_summary(f"Working… {done} of {self.batch_size}")
@@ -901,6 +965,7 @@ class App:
                 f"{c['failed']} failed")
         self.set_summary(text, RED if c["failed"] else GREEN)
         self.log_line(text)
+        self.save_batch()
         if self.quit_when_done:                  # the user chose to quit while it ran
             self.root.destroy()
             return
@@ -914,6 +979,7 @@ class App:
 
     def on_close(self):
         self.save_settings()
+        self.save_batch()
         if self.running:
             if not messagebox.askyesno("Batch running",
                                        "A batch is running. Stop after the current file and quit?"):
