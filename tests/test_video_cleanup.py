@@ -68,15 +68,6 @@ def chapters(path):
             for c in data["chapters"]]
 
 
-def psnr(a, ta, b, tb):
-    """PSNR of the picture at ta in a against the one at tb in b (inf when identical)."""
-    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-ss", str(ta), "-i", str(a),
-                        "-ss", str(tb), "-i", str(b), "-frames:v", "1", "-lavfi", "psnr",
-                        "-f", "null", "-"], capture_output=True, text=True)
-    m = re.search(r"average:(\S+)", r.stderr)
-    return float("inf") if m.group(1) == "inf" else float(m.group(1))
-
-
 def psnr_frames(a, na, b, nb):
     """PSNR of frame number na of a against frame number nb of b."""
     r = subprocess.run(["ffmpeg", "-hide_banner", "-nostdin", "-i", str(a), "-i", str(b),
@@ -190,8 +181,9 @@ class CuttingMp4(unittest.TestCase):
     def test_pictures_come_from_the_right_places(self):
         # test pattern shows the time, so a wrong cut or an offset gives a low PSNR
         base = WORK / "base.mp4"
-        for out_t, src_t in ((5.0, 5.0), (9.7, 9.7), (10.3, 16.3), (20.0, 26.0), (33.0, 39.0)):
-            self.assertGreater(psnr(self.out, out_t, base, src_t), 30, f"at {out_t}s")
+        # (frame in the output, frame in the source): the ad is source frames 300-479
+        for out_n, src_n in ((150, 150), (290, 290), (310, 490), (600, 780), (990, 1170)):
+            self.assertGreater(psnr_frames(self.out, out_n, base, src_n), 30, f"frame {out_n}")
 
     def test_chapters_are_kept_and_retimed(self):
         titles = [(round(s), round(e), t) for s, e, t in chapters(self.out)
@@ -344,7 +336,7 @@ class Mkv(unittest.TestCase):
         self.assertAlmostEqual(duration(out), 34.0, delta=0.1)
         self.assertEqual(len(frame_times(out)), FRAMES)
         self.assertIn(("audio", audio), codecs(out))
-        self.assertGreater(psnr(out, 20.0, WORK / "base.mp4", 26.0), 30)
+        self.assertGreater(psnr_frames(out, 600, WORK / "base.mp4", 780), 30)   # 20 s <- 26 s
         return out, log
 
     def test_aac(self):
