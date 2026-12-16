@@ -1,1 +1,3 @@
 private_samples/
+__pycache__/
+*.pyc
