@@ -130,6 +130,10 @@ The window remembers the last input folder, the output folder and the start/end 
 in `~/.strip_ads_gui.json`. The option checkboxes always start unchecked.
 Files in the list that failed or were cancelled run again on the next Start.
 
+The look (white panels, dark-red buttons, thin auto-hiding scrollbars) follows the
+mk_ssh project. To give the window an icon, put a PNG named `strip_ads.png` next to
+`strip_ads_gui.py`; it is used automatically if present.
+
 ## Limitations
 
 - **Ad detection relies on chapter markers.** Tubi-style files work. Files with no
