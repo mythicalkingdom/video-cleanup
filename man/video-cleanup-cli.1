@@ -198,6 +198,12 @@ Settings of the graphical program (not used by this command).
 Advertisements are recognised by chapter titles, so a file without such chapters is
 skipped.
 .PP
+MKV files are read like MP4 files, and the output is always an MP4.
+Video other than H.264 is handled as follows: H.265 is cut on keyframes, and anything else
+(VP9, AV1, ...) is re-encoded as a whole.
+Audio other than AAC, AC-3, E-AC-3, MP3, MP2 and Opus (DTS, FLAC, ...) is converted to AAC.
+The program says so when it does this.
+.PP
 The chapters other than the advertisements (re-timed to the new video), the file's tags and
 the language of each audio track are kept.
 Cover art is not.

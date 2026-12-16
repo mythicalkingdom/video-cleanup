@@ -201,6 +201,18 @@ error and leaves no partial output behind; the rest of the batch still runs.
 
 ### Notes on different kinds of files
 
+- **MKV (Matroska) files** work like MP4 files: chapters, tags and (with `--subtitles`)
+  text subtitles are read, and the result is always an `.mp4`. What the MP4 can't hold is
+  handled for you, with a note in the log:
+  - video other than H.264 or H.265 (VP9, AV1, older MPEG-4 and so on) can't be cut by
+    copying, so the whole video is re-encoded to H.264;
+  - H.265 video is cut on keyframes (the short exact re-encode next to a cut needs
+    H.264), so a little of an ad may remain, as with `--keyframe-cuts`;
+  - audio is copied when it is AAC, AC-3, E-AC-3, MP3, MP2 or Opus, and converted to AAC
+    otherwise (DTS, FLAC, TrueHD and so on). Converting lossless audio loses the lossless
+    part;
+  - image-based subtitles (PGS, DVD) and attachments such as fonts are not carried over.
+
 - Files that mark ad breaks with "Advertisement" chapters work as described above. (In
   testing, the removed time matched the ad duration recorded in the file's own metadata.)
 - Some recordings are **screen captures of a web player**: the movie sits in a window and

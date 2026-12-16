@@ -372,16 +372,51 @@ def write_ffmetadata(path, tags, chapters):
 
 
 def video_packets(path, t0, t1):
-    """Video packets between t0-3 and t1+3 as sorted (pts, dts, is_key) tuples."""
+    """Video packets between t0-3 and t1+3 as (pts, dts, is_key) tuples sorted by pts.
+    dts is None where ffprobe gives N/A (the first packet of a stream or window in some
+    containers, such as Matroska); packets without a pts are skipped."""
     out = _run(["ffprobe", "-v", "error", "-select_streams", "v:0",
                 "-show_entries", "packet=pts_time,dts_time,flags", "-of", "csv=p=0",
                 "-read_intervals", f"{max(t0 - 3, 0):.3f}%{t1 + 3:.3f}", str(path)])
     pkts = []
     for line in out.splitlines():
         parts = line.strip().split(",")
-        if len(parts) >= 3 and parts[0] and parts[1]:
-            pkts.append((float(parts[0]), float(parts[1]), "K" in parts[2]))
-    return sorted(pkts)
+        if len(parts) >= 3 and parts[0] not in ("", "N/A"):
+            dts = float(parts[1]) if parts[1] not in ("", "N/A") else None
+            pkts.append((float(parts[0]), dts, "K" in parts[2]))
+    return sorted(pkts, key=lambda p: p[0])
+
+
+# audio codecs that can go through the MPEG-TS pieces and into an MP4 as they are;
+# anything else (DTS, FLAC, ...) is converted to AAC when the pieces are cut
+COPY_AUDIO = {"aac", "ac3", "eac3", "mp3", "mp2", "opus"}
+# video codecs that can be cut by copying (through MPEG-TS pieces); others are re-encoded
+COPY_BSF = {"h264": "h264_mp4toannexb", "hevc": "hevc_mp4toannexb"}
+
+
+def audio_streams(path):
+    """[(codec_name, channels)] for the audio streams, in file order."""
+    data = json.loads(_run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                            "stream=codec_name,channels", "-of", "json", str(path)]))
+    return [(s.get("codec_name", ""), int(s.get("channels") or 2))
+            for s in data.get("streams", [])]
+
+
+def audio_args(streams, log=None):
+    """ffmpeg options for the audio streams: copy what can be copied, convert the rest to
+    AAC. Returns (cut_args, final_codecs): options for cutting the pieces, and the codec each
+    stream has afterwards."""
+    args, final = [], []
+    for k, (codec, channels) in enumerate(streams):
+        if codec in COPY_AUDIO:
+            final.append(codec)
+            continue
+        if log:
+            log(f"    note: audio track {k + 1} is {codec or 'unknown'}, which can't be "
+                "copied into the MP4; converting it to AAC")
+        args += [f"-c:a:{k}", "aac", f"-b:a:{k}", f"{min(640, 96 * channels)}k"]
+        final.append("aac")
+    return args, final
 
 
 def nearest_keyframe(path, t):
@@ -400,7 +435,8 @@ def head_info(path, s):
 
 def tail_info(path, e):
     """(pts, dts) of the last keyframe at or before e (+20 ms), else (None, None)."""
-    keys = [p for p in video_packets(path, e - 10, e) if p[2] and p[0] <= e + 0.02]
+    keys = [p for p in video_packets(path, e - 10, e)
+            if p[2] and p[1] is not None and p[0] <= e + 0.02]
     return (keys[-1][0], keys[-1][1]) if keys else (None, None)
 
 
@@ -521,6 +557,7 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
         exact = False
 
     vsegs, asegs = [], []
+    a_cut_args, _ = audio_args(audio_streams(src), log)    # (logs the conversions once)
     removed = 0.0     # ad time removed before the current range
 
     def common(start, length):
@@ -533,7 +570,9 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
     def video_copy(start, length):
         f = tmp / f"v{len(vsegs):03d}.ts"
         run_ffmpeg(*common(start, length), "-i", str(src), "-map", "0:v:0", "-an",
-                   "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", *stamps(), str(f))
+                   "-c:v", "copy", *(["-bsf:v", COPY_BSF[vinfo["codec_name"]]]
+                                     if vinfo.get("codec_name") in COPY_BSF else []),
+                   *stamps(), str(f))
         vsegs.append(f)
 
     # short stretches next to cuts: slow preset, very high quality (they are tiny);
@@ -568,7 +607,7 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
     def audio_copy(s, e):
         f = tmp / f"a{len(asegs):03d}.ts"
         run_ffmpeg(*common(s, e - s), "-i", str(src), "-map", "0:a?", "-vn",
-                   "-c:a", "copy", *stamps(), str(f))
+                   "-c:a", "copy", *a_cut_args, *stamps(), str(f))
         asegs.append(f)
 
     prev_end = 0.0
@@ -677,6 +716,10 @@ def process(src, outdir, opts, log=print, progress=None):
     if not ads and not opts.skip_start and not opts.skip_end and not whole:
         log(f"{src.name}: nothing to do, skipping")
         return "skipped", "nothing to do"
+    if not whole and vinfo.get("codec_name") not in COPY_BSF:
+        log(f"    note: the video is {vinfo.get('codec_name', 'unknown')}, which can't be cut "
+            "by copying; re-encoding the whole video")
+        whole = True
     if whole and not opts.exact:
         log("    note: the whole video is re-encoded, and its cuts are exact (keyframe cuts "
             "are not used)")
@@ -728,7 +771,8 @@ def process(src, outdir, opts, log=print, progress=None):
                 maps += ["-map", f"{n}:a"]
                 n += 1
             sub_args = []
-            if opts.codec == "h265" and whole:
+            if (opts.codec == "h265" and whole) or (
+                    vinfo.get("codec_name") == "hevc" and not whole):
                 sub_args += ["-tag:v", "hvc1"]         # the tag Apple players and TVs expect
             for k, (srt, lang) in enumerate(subs):
                 inputs += ["-i", srt.name]
@@ -745,8 +789,13 @@ def process(src, outdir, opts, log=print, progress=None):
                 inputs += ["-f", "ffmetadata", "-i", "meta.txt"]
                 maps += ["-map_metadata", str(n), "-map_chapters", str(n)]
                 n += 1
+            # TS holds AAC as ADTS, MP4 needs the AudioSpecificConfig
+            a_final_args = []
+            for k, codec in enumerate(audio_args(audio_streams(src))[1]):
+                if codec == "aac":
+                    a_final_args += [f"-bsf:a:{k}", "aac_adtstoasc"]
             run_ffmpeg(*inputs, *maps, "-output_ts_offset", f"{-BASE:.6f}", "-c", "copy",
-                       *sub_args, "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart",
+                       *sub_args, *a_final_args, "-movflags", "+faststart",
                        str(dst.resolve()), cwd=tmp)
     except BaseException:
         dst.unlink(missing_ok=True)             # never leave a half-written file behind
