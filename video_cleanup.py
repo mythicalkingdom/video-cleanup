@@ -276,50 +276,57 @@ _CROP_RX = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
 
 def detect_crop(src, vinfo, ranges, samples=20, log=None):
     """Find the borders of the picture that never change (black bars, but also static
-    margins such as the page around a screen capture). Short bursts of frames are taken at
-    evenly spaced points inside the kept ranges; ffmpeg's difference between successive
-    frames is black wherever nothing moves, and the area that changes in any burst is the
-    picture. Returns (left, right, top, bottom) in pixels. Using the union of all bursts
-    means a still scene can't cause too much to be cut. A result that would remove more
-    than a third of the width or of the height is not trusted: (0, 0, 0, 0) comes back and
-    log(message), if given, says what was found."""
+    margins such as the page around a screen capture). Three frames, half a second apart,
+    are taken at each of `samples` points spread evenly over the kept ranges, and every
+    frame is compared with the next one: the difference is black wherever the two are
+    identical. Frames from different points are minutes apart and show different scenes, so
+    real picture differs between them while a margin stays the same, even if the picture
+    itself is still for a while; the frames within a point catch motion. The area that
+    differs in any pair is the picture; returns (left, right, top, bottom) in pixels.
+    A result that would remove more than a third of the width or of the height is not
+    trusted: (0, 0, 0, 0) comes back and log(message), if given, says what was found."""
     w0, h0 = int(vinfo["width"]), int(vinfo["height"])
     total = sum(e - s for s, e in ranges)
-    x0, y0, x1, y1 = w0, h0, 0, 0
-    found = False
-    outliers = True                           # older ffmpeg builds lack max_outliers
-    for i in range(samples):
-        pos = (i + 0.5) / samples * total
-        for s, e in ranges:                       # map into the kept ranges
-            if pos < e - s:
-                t = s + pos
-                break
-            pos -= e - s
-        else:
-            continue
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
+        tmp, n = Path(tmpname), 0
+        for i in range(samples):
+            pos = (i + 0.5) / samples * total
+            for s, e in ranges:                   # map into the kept ranges
+                if pos < e - s:
+                    t = s + pos
+                    break
+                pos -= e - s
+            else:
+                continue
+            try:
+                run_ffmpeg("-ss", f"{t:.3f}", "-i", str(src), "-frames:v", "3", "-an",
+                           "-vf", "fps=2,format=gray", "-start_number", str(n),
+                           "f%04d.png", cwd=tmp)
+            except ProcessingError:
+                continue                          # e.g. a seek past the last frame
+            n = len(list(tmp.glob("f*.png")))
+        if n < 2:
+            return 0, 0, 0, 0
         err = None
+        outliers = True                           # older ffmpeg builds lack max_outliers
         while err is None:
-            vf = ("fps=4,tblend=all_mode=difference,cropdetect=limit=6:round=2:reset=0"
+            vf = ("tblend=all_mode=difference,cropdetect=limit=6:round=2:reset=0"
                   + (":max_outliers=4" if outliers else ""))
             try:
-                err = _run(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{t:.3f}", "-i",
-                            str(src), "-t", "3", "-an", "-vf", vf, "-f", "null", "-"],
+                err = _run(["ffmpeg", "-hide_banner", "-nostdin", "-framerate", "1", "-i",
+                            "f%04d.png", "-vf", vf, "-f", "null", "-"], cwd=tmp,
                            want_stderr=True)
             except ProcessingError:
                 if not outliers:
                     raise
                 outliers = False                  # retry without that option
-        hits = _CROP_RX.findall(err)
-        if not hits:
-            continue                              # nothing moved in this burst
-        w, h, x, y = map(int, hits[-1])
-        if w < 16 or h < 16:
-            continue
-        found = True
-        x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x + w), max(y1, y + h)
-    if not found:
+    hits = _CROP_RX.findall(err)
+    if not hits:
+        return 0, 0, 0, 0                         # nothing differed at all
+    w, h, x, y = map(int, hits[-1])
+    if w < 16 or h < 16:
         return 0, 0, 0, 0
-    sides = [x0, w0 - x1, y0, h0 - y1]
+    sides = [x, w0 - x - w, y, h0 - y - h]
     if sides[0] + sides[1] > w0 / 3 or sides[2] + sides[3] > h0 / 3:
         if log:
             log(f"found left {sides[0]}, right {sides[1]}, top {sides[2]}, bottom {sides[3]}, "

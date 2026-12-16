@@ -81,8 +81,11 @@ Cropping re-encodes the whole video.
 .B \-\-auto\-crop
 Find the borders of the picture that never change, such as black bars or the static page
 around a screen capture, and crop them (the whole video is re-encoded).
-Twenty short bursts of frames are taken inside the kept parts, and only what stayed unchanged
-in all of them is cropped.
+At twenty points spread over the kept parts three frames, half a second apart, are taken and
+every frame is compared with the next.
+Frames from different points are minutes apart, so the picture differs between them while a
+margin stays identical, even if the picture is still for a while.
+Only what stayed unchanged in every comparison is cropped.
 A permanent graphic along an edge is cropped too, and a margin that contains an animation is
 not found; check the result with
 .BR \-\-dry\-run .

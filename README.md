@@ -165,10 +165,12 @@ error and leaves no partial output behind; the rest of the batch still runs.
 ### Notes on cropping
 
 - `--auto-crop` looks for the parts of the picture that **never change**, not just black
-  ones, so it also finds static margins such as the web page around a screen capture. It
-  takes twenty short bursts of frames at points inside the parts that are kept and crops
-  only what stayed unchanged in **all** of them, so a still scene or a dark one can't
-  cause too much to be cut.
+  ones, so it also finds static margins such as the web page around a screen capture. At
+  twenty points spread over the parts that are kept it takes three frames half a second
+  apart, and compares every frame with the next. Frames from different points are minutes
+  apart and show different scenes, so real picture differs between them while a margin stays
+  identical, even when the picture itself is still for a while. It crops only what stayed
+  unchanged in **all** of the comparisons. It takes about 4-7 seconds per file.
 - What it can get wrong: something at the edge that is really part of the picture but
   never changes (a permanent graphic along one side) is cropped too, and a margin with
   a clock or an animation in it is not found. Check the result with `--dry-run` or the
