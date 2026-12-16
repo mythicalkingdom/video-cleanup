@@ -43,8 +43,8 @@ release; the workflow can also be started by hand from the Actions tab.
 
 ## How it works
 
-The sources this was written for (Tubi downloads) mark each ad break as an MP4 **chapter
-titled "Advertisement"**. The script reads the chapters and keeps everything else:
+The files this was written for mark each ad break as an MP4 **chapter titled
+"Advertisement"**. The script reads the chapters and keeps everything else:
 
 1. Video and audio are cut separately, so each is cut exactly where it should be.
 2. Almost everything is **stream-copied** (no re-encoding).
@@ -115,21 +115,22 @@ error and leaves no partial output behind; the rest of the batch still runs.
   file's duration if there are no chapters).
 - If no keyframe is found near the target, the skip is ignored with a message.
 
-### Notes on sources
+### Notes on different kinds of files
 
-- **Tubi** and **ABC** downloads mark ad breaks with "Advertisement" chapters and work
-  as described above. (In testing, the removed time matched the file's own `AdDuration`
-  tag.)
-- **ABC downloads are screen captures of ABC's web player.** The movie sits in a 4:3
-  window, and the page's logo, search/menu icons and title bar stay visible in the side
-  margins for the whole video. This program cannot remove that: it would need cropping,
-  which means re-encoding the entire video.
-- ABC files also open with about 5 seconds of black web page before the first ad. After
-  the ads are removed the result still starts with it. `--skip-start 5` drops it
-  completely (the nearest keyframe to 5 s is at 5.07 s, just past the end of that
-  chapter); `--skip-start 4` leaves about a second of black. Check a file's first
+- Files that mark ad breaks with "Advertisement" chapters work as described above. (In
+  testing, the removed time matched the ad duration recorded in the file's own metadata.)
+- Some recordings are **screen captures of a web player**: the movie sits in a window and
+  the page's logo, icons and title bar stay visible in the margins for the whole video.
+  This program cannot remove that: it would need cropping, which means re-encoding the
+  entire video.
+- Such captures may also open with a few seconds of black web page before the first ad,
+  so the result still starts with it after the ads are removed. Use `--skip-start` with a
+  value just past the end of that part (for example `--skip-start 5` when it ends at
+  about 5.0 s) to drop it completely; the nearest keyframe decides where the cut falls, so
+  a slightly smaller value can leave about a second of black. Check a file's first
   keyframes with `ffprobe` if the timing differs.
-- **The Roku Channel** files tested had no chapters and no ads, so they are skipped.
+- Files with no chapters and no ads are skipped. A `HasAdvertisements` metadata tag is not
+  reliable, so it is not used.
 
 ## GUI
 
@@ -158,18 +159,17 @@ mk_ssh project. The window icon is `video_cleanup.png` next to `video_cleanup_gu
 
 ## Limitations
 
-- **Ad detection relies on chapter markers.** Tubi-style files work. Files with no
-  chapters are skipped. In testing, Tubi and ABC files worked, while four files from
-  The Roku Channel had no chapters and no ads, so nothing was done to them. Their `HasAdvertisements` metadata tag is
-  not reliable, so it is not used. Other sources may need a different `--pattern` or
-  support that doesn't exist yet.
+- **Ad detection relies on chapter markers.** Files with "Advertisement" chapters work.
+  Files with no chapters are skipped, and a `HasAdvertisements` metadata tag is not
+  reliable, so it is not used. Files that mark ads differently may need a different
+  `--pattern` or support that doesn't exist yet.
 - **Exact cuts need H.264 video.** Other codecs fall back to keyframe cuts, with a
   warning.
 - **Subtitles:** only text tracks (for example `mov_text`, SRT, WebVTT) are carried
   over; bitmap subtitles are not. Styling tags are simplified.
 - **Timing precision:** video cuts are frame-exact. Audio is copied, so it is cut on
   audio-frame boundaries (about 21 ms), which is not noticeable. Sync was checked from
-  timestamps on Tubi-style H.264/AAC files and by listening to two of them; if you hit a
+  timestamps on H.264/AAC files with chapter-marked ads and by listening to two of them; if you hit a
   file where audio and video drift, please keep it as a test case.
 - The output is always `.mp4`.
 
