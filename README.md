@@ -48,6 +48,18 @@ under wine.
 Pushing a tag such as `v1.0.0` builds both on GitHub Actions and attaches them to a
 release; the workflow can also be started by hand from the Actions tab.
 
+## Linux package (.deb)
+
+Debian, Ubuntu and derivatives can install the `.deb` from the releases page:
+
+```
+sudo apt install ./video-cleanup_1.0.0_all.deb
+```
+
+It pulls in Python 3, Tk and ffmpeg, adds a "Video Cleanup" menu entry, and installs two
+commands: `video-cleanup` (the window) and `video-cleanup-cli` (the command line).
+To build it yourself: `tools/build-deb.sh` (needs `dpkg-deb`; the result is in `dist/`).
+
 ## How it works
 
 The files this was written for mark each ad break as an MP4 **chapter titled
