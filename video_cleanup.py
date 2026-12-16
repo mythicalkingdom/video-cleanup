@@ -274,13 +274,15 @@ def extract_frame(src, t, dst, max_width=None):
 _CROP_RX = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
 
 
-def detect_crop(src, vinfo, ranges, samples=20):
+def detect_crop(src, vinfo, ranges, samples=20, log=None):
     """Find the borders of the picture that never change (black bars, but also static
     margins such as the page around a screen capture). Short bursts of frames are taken at
     evenly spaced points inside the kept ranges; ffmpeg's difference between successive
     frames is black wherever nothing moves, and the area that changes in any burst is the
     picture. Returns (left, right, top, bottom) in pixels. Using the union of all bursts
-    means a still scene can't cause too much to be cut."""
+    means a still scene can't cause too much to be cut. A result that would remove more
+    than a third of the width or of the height is not trusted: (0, 0, 0, 0) comes back and
+    log(message), if given, says what was found."""
     w0, h0 = int(vinfo["width"]), int(vinfo["height"])
     total = sum(e - s for s, e in ranges)
     x0, y0, x1, y1 = w0, h0, 0, 0
@@ -315,9 +317,15 @@ def detect_crop(src, vinfo, ranges, samples=20):
             continue
         found = True
         x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x + w), max(y1, y + h)
-    if not found or (x1 - x0) < w0 / 2 or (y1 - y0) < h0 / 2:
-        return 0, 0, 0, 0       # nothing found, or an implausibly small "picture"
+    if not found:
+        return 0, 0, 0, 0
     sides = [x0, w0 - x1, y0, h0 - y1]
+    if sides[0] + sides[1] > w0 / 3 or sides[2] + sides[3] > h0 / 3:
+        if log:
+            log(f"found left {sides[0]}, right {sides[1]}, top {sides[2]}, bottom {sides[3]}, "
+                "but that removes more than a third of the picture, so it is ignored "
+                "(give the crop sizes yourself if it is right)")
+        return 0, 0, 0, 0
     return tuple(v if v >= 2 else 0 for v in sides)       # ignore 1-pixel noise
 
 
@@ -632,12 +640,15 @@ def process(src, outdir, opts, log=print, progress=None):
     if opts.auto_crop:                  # look at the kept parts of the picture
         if opts.crop_active:
             log("    note: automatic crop replaces the crop sizes you gave")
-        found = detect_crop(src, vinfo, ranges)
+        noted = []
+        found = detect_crop(src, vinfo, ranges, log=lambda m: (
+            noted.append(m), log("    automatic crop: " + m)))
         opts = replace(opts, auto_crop=False, crop_left=found[0], crop_right=found[1],
                        crop_top=found[2], crop_bottom=found[3])
-        log("    automatic crop: " + (f"left {found[0]}, right {found[1]}, top {found[2]}, "
-                                      f"bottom {found[3]}" if found != (0, 0, 0, 0)
-                                      else "no unchanging borders found"))
+        if not noted:
+            log("    automatic crop: " + (f"left {found[0]}, right {found[1]}, top {found[2]}, "
+                                          f"bottom {found[3]}" if any(found)
+                                          else "no unchanging borders found"))
     filters, size = [], (int(vinfo["width"]), int(vinfo["height"]))
     crop_vf = None
     if opts.crop_active:

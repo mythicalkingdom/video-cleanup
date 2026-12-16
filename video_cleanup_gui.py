@@ -967,7 +967,8 @@ class CropPreview:
         self.win.configure(cursor="watch")
         self.win.update_idletasks()
         try:
-            found = video_cleanup.detect_crop(self.src, self.vinfo, self.ranges)
+            notes = []
+            found = video_cleanup.detect_crop(self.src, self.vinfo, self.ranges, log=notes.append)
         except video_cleanup.ProcessingError as e:
             self.win.configure(cursor="")
             messagebox.showerror("Detection failed", str(e), parent=self.win)
@@ -975,6 +976,9 @@ class CropPreview:
         self.win.configure(cursor="")
         for side, v in zip(SIDES, found):
             self.vars[side].set(str(v))
+        if notes:
+            self.result.set("Detection ignored: " + notes[0])
+            return
         self.result.set("No unchanging borders found." if not any(found) else
                         "Found unchanging borders: left %d, right %d, top %d, bottom %d." % found)
 

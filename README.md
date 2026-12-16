@@ -172,8 +172,9 @@ error and leaves no partial output behind; the rest of the batch still runs.
 - What it can get wrong: something at the edge that is really part of the picture but
   never changes (a permanent graphic along one side) is cropped too, and a margin with
   a clock or an animation in it is not found. Check the result with `--dry-run` or the
-  GUI's **Preview…**, which shows the crop on a frame. A result that would leave less
-  than half the picture is ignored.
+  GUI's **Preview…**, which shows the crop on a frame. A result that would remove more than
+  a third of the width or of the height is ignored (the log says what was found, and you can
+  still give the sizes yourself).
 
 - Give the number of pixels to remove from each edge, for example
   `--crop-left 80 --crop-right 80` turns a 640x360 video into 480x360.
