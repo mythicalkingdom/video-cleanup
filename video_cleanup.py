@@ -274,7 +274,7 @@ def extract_frame(src, t, dst, max_width=None):
 _CROP_RX = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
 
 
-def detect_crop(src, vinfo, ranges, samples=9):
+def detect_crop(src, vinfo, ranges, samples=20):
     """Find the borders of the picture that never change (black bars, but also static
     margins such as the page around a screen capture). Short bursts of frames are taken at
     evenly spaced points inside the kept ranges; ffmpeg's difference between successive

@@ -166,7 +166,7 @@ error and leaves no partial output behind; the rest of the batch still runs.
 
 - `--auto-crop` looks for the parts of the picture that **never change**, not just black
   ones, so it also finds static margins such as the web page around a screen capture. It
-  takes nine short bursts of frames at points inside the parts that are kept and crops
+  takes twenty short bursts of frames at points inside the parts that are kept and crops
   only what stayed unchanged in **all** of them, so a still scene or a dark one can't
   cause too much to be cut.
 - What it can get wrong: something at the edge that is really part of the picture but
