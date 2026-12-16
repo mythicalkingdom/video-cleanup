@@ -242,13 +242,13 @@ python3 video_cleanup_gui.py
    remembered.
 
 The window remembers the last input folder, the output folder and the start/end seconds
-in `~/.video_cleanup_gui.json` (on Windows: `%APPDATA%\\Video Cleanup\\settings.json`). The
+in `~/.video_cleanup_gui.json` (on Windows: `%APPDATA%\Video Cleanup\settings.json`). The
 option checkboxes always start unchecked.
 
 The **batch list is kept between sessions**. Items that are not finished (waiting,
 cancelled, failed, or running when the program stopped, even by a crash or power cut) are
 saved after every change in `~/.video_cleanup_batch.json` (on Windows:
-`%APPDATA%\\Video Cleanup\\batch.json`) and come back the next time you start the program,
+`%APPDATA%\Video Cleanup\batch.json`) and come back the next time you start the program,
 each with the options it was added with. Finished items are not kept, so a restored list never
 repeats finished work. Files that no longer exist are dropped, and the log says how many.
 **Clear list** (or removing items) updates the saved list too.
