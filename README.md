@@ -38,6 +38,13 @@ python build.py                 # -> dist\VideoCleanup.exe
 iscc video_cleanup.iss          # -> dist\installer\VideoCleanup_setup.exe (needs Inno Setup 6)
 ```
 
+On Linux you can build both under wine instead: `tools/build-win.sh` (exe only) or
+`tools/build-win.sh installer`. PyInstaller can't cross-compile, so the first run sets up a
+private wine prefix (`~/.local/share/video_cleanup-wine`) with Windows Python and
+PyInstaller; the installer step runs Inno Setup from your normal `~/.wine`. See the header
+of the script for the settings. The built installer installs, starts and uninstalls cleanly
+under wine.
+
 Pushing a tag such as `v1.0.0` builds both on GitHub Actions and attaches them to a
 release; the workflow can also be started by hand from the Actions tab.
 

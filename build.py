@@ -41,7 +41,8 @@ def clean():
 
 def build():
     print(f"Building {APP_NAME} for {platform.system()}...")
-    cmd = ["pyinstaller", "--clean", "--noconfirm", "--onefile", "--windowed",
+    # "python -m PyInstaller" rather than the pyinstaller command: works without Scripts on PATH
+    cmd = [sys.executable, "-m", "PyInstaller", "--clean", "--noconfirm", "--onefile", "--windowed",
            "--name", APP_NAME, ENTRY_POINT]
     if os.path.exists(ICON_FILE):
         cmd.extend(["--icon", ICON_FILE])
