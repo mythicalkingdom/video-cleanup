@@ -29,7 +29,7 @@ def default_settings_path():
 SETTINGS_FILE = default_settings_path()
 LEGACY_SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"     # from before the rename
 SIDES = ("left", "right", "top", "bottom")
-DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5",
+DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18",
             **{f"crop_{side}": "0" for side in SIDES}}
 FILETYPES = [("Video files", "*.mp4 *.m4v *.mov *.mkv"), ("All files", "*.*")]
 PENDING = ("Queued", "Cancelled")           # statuses (or prefixes) that Start will run
@@ -182,7 +182,7 @@ class App:
         self.root = root
         root.title("Video Cleanup")
         # fit small laptop screens (e.g. 1366x768) as well as big ones
-        height = min(910, max(560, root.winfo_screenheight() - 90))
+        height = min(950, max(560, root.winfo_screenheight() - 90))
         root.geometry(f"920x{height}")
         root.minsize(780, min(720, height))
         root.configure(bg="white")
@@ -213,6 +213,9 @@ class App:
         self.v_end_on = tk.BooleanVar(value=False)
         self.v_start = tk.StringVar(value=self.settings["skip_start"])
         self.v_end = tk.StringVar(value=self.settings["skip_end"])
+        self.v_reencode = tk.BooleanVar(value=False)
+        self.v_quality_on = tk.BooleanVar(value=False)
+        self.v_quality = tk.StringVar(value=self.settings["quality"])
         self.v_crop_on = tk.BooleanVar(value=False)
         self.v_crop = {side: tk.StringVar(value=self.settings[f"crop_{side}"]) for side in SIDES}
         self.v_subs = tk.BooleanVar(value=False)
@@ -324,6 +327,17 @@ class App:
         tk.Label(crop, text="re-encodes the whole video (slow)", font=(self.ui, 10),
                  fg=MUTED, bg="white").pack(side=tk.LEFT, padx=(12, 0))
 
+        enc = tk.Frame(opt, bg="white")
+        enc.grid(row=5, column=0, columnspan=4, sticky="w", pady=2)
+        self.cb_reencode = ttk.Checkbutton(enc, text="Re-encode the whole video", variable=self.v_reencode)
+        self.cb_reencode.pack(side=tk.LEFT, padx=(0, 18))
+        self.cb_quality = ttk.Checkbutton(enc, text="Quality (CRF)", variable=self.v_quality_on)
+        self.cb_quality.pack(side=tk.LEFT, padx=(0, 6))
+        self.quality_entry = ttk.Entry(enc, textvariable=self.v_quality, width=5, font=(self.ui, 11))
+        self.quality_entry.pack(side=tk.LEFT)
+        tk.Label(enc, text="0-51, lower = better, bigger (default 18)", font=(self.ui, 10), fg=MUTED,
+                 bg="white").pack(side=tk.LEFT, padx=(10, 0))
+
         # -- toolbar ----------------------------------------------------------
         bar = tk.Frame(main, bg="white")
         bar.pack(fill=tk.X, pady=(0, 6))
@@ -405,7 +419,7 @@ class App:
         self.log.tag_configure("file", foreground=NAVY, font=(self.mono, 10))
         self.log.tag_configure("detail", foreground=MUTED)
 
-        for var in (self.v_start_on, self.v_end_on, self.v_crop_on):
+        for var in (self.v_start_on, self.v_end_on, self.v_crop_on, self.v_quality_on):
             var.trace_add("write", lambda *_: self.sync_entries())
         self.sync_entries()
 
@@ -421,6 +435,7 @@ class App:
     def sync_entries(self):
         self.start_entry.configure(state="normal" if self.v_start_on.get() else "disabled")
         self.end_entry.configure(state="normal" if self.v_end_on.get() else "disabled")
+        self.quality_entry.configure(state="normal" if self.v_quality_on.get() else "disabled")
         for entry in self.crop_entries:
             entry.configure(state="normal" if self.v_crop_on.get() else "disabled")
 
@@ -438,6 +453,8 @@ class App:
             self.v_keyframe.set(True)
             self.cb_keyframe.configure(state="disabled")
             self.cb_crop.configure(state="disabled")      # cropping needs the same encoder
+            self.cb_reencode.configure(state="disabled")
+            self.cb_quality.configure(state="disabled")
 
     # ------------------------------------------------------------ settings / log
 
@@ -445,6 +462,7 @@ class App:
         self.settings["output_dir"] = self.v_output.get().strip()
         self.settings["skip_start"] = self.v_start.get().strip() or DEFAULTS["skip_start"]
         self.settings["skip_end"] = self.v_end.get().strip() or DEFAULTS["skip_end"]
+        self.settings["quality"] = self.v_quality.get().strip() or DEFAULTS["quality"]
         for side in SIDES:
             self.settings[f"crop_{side}"] = self.v_crop[side].get().strip() or "0"
         try:
@@ -511,9 +529,20 @@ class App:
                 messagebox.showerror("Invalid crop", "Enter whole numbers of pixels (0 or more) "
                                      "for the crop sides, at least one above 0, or untick Crop.")
                 return None
+        quality = None
+        if self.v_quality_on.get():
+            try:
+                quality = int(self.v_quality.get().strip())
+                if not 0 <= quality <= 51:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Invalid quality",
+                                     "Quality (CRF) is a whole number from 0 to 51.")
+                return None
         return video_cleanup.Options(
             exact=not self.v_keyframe.get(), skip_start=secs[0], skip_end=secs[1],
-            subtitles=self.v_subs.get(), **{f"crop_{side}": crop[side] for side in SIDES})
+            subtitles=self.v_subs.get(), reencode=self.v_reencode.get(), quality=quality,
+            **{f"crop_{side}": crop[side] for side in SIDES})
 
     @staticmethod
     def describe(opts, recursive):
@@ -522,6 +551,10 @@ class App:
             parts.append(f"skip start {opts.skip_start:g}s")
         if opts.skip_end:
             parts.append(f"skip end {opts.skip_end:g}s")
+        if opts.reencode and not opts.crop_active:
+            parts.append("re-encode all")
+        if opts.quality is not None:
+            parts.append(f"CRF {opts.quality}")
         if opts.crop_active:
             parts.append(f"crop L{opts.crop_left} R{opts.crop_right} "
                          f"T{opts.crop_top} B{opts.crop_bottom}")

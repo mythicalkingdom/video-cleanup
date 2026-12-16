@@ -98,6 +98,8 @@ skipped.
 | `--skip-start SEC` | Drop the first ~`SEC` seconds (e.g. a banner), cutting at the **nearest keyframe**. |
 | `--skip-end SEC` | Drop the last ~`SEC` seconds, cutting at the nearest keyframe. |
 | `--crop-left PX`, `--crop-right PX`, `--crop-top PX`, `--crop-bottom PX` | Crop that many pixels from each edge. This **re-encodes the whole video** (libx264, CRF 18), so it takes minutes instead of seconds; the audio is still copied. Cuts are exact. See below. |
+| `--reencode` | Re-encode the **whole video** (libx264) instead of copying it. Slow, but the cuts are exact and the quality is uniform. Implied by any crop. |
+| `--quality CRF` | x264 quality for everything that is re-encoded, 0-51: lower is better and bigger (18 near-lossless, 23 is x264's own default). Default: 18 for a whole video, 14 for the short stretches next to cuts. |
 | `--keyframe-cuts` | Never re-encode. Ad cuts then land on keyframes, so up to about a second of ad may remain at a cut. Fastest. |
 | `-p`, `--pattern REGEX` | Case-insensitive regex for ad chapter titles. Default matches `ad`, `ads`, `advert`, `advertisement`, `advertising` (the whole title). |
 | `-n`, `--dry-run` | Show what would be kept; write nothing. |
@@ -115,6 +117,18 @@ Examples:
 
 Exit status is 0 if every file succeeded, 1 otherwise. A failed file prints a readable
 error and leaves no partial output behind; the rest of the batch still runs.
+
+### Notes on quality and re-encoding
+
+- `--quality` sets the CRF for **all** re-encoding, including the short stretches next to
+  cuts. Each step of about 6 roughly halves or doubles the file size. For already
+  compressed downloads, going below 18 mostly adds size, not detail; 20-22 is smaller and
+  usually fine.
+- `--reencode` re-encodes the whole video without cropping, for example to give it uniform
+  quality or to make exact cuts with no copied part. A file with only that is written as
+  `<name> (reencoded).mp4`. Audio is still copied.
+- The video must be H.264 for the normal cutting; a whole-video re-encode accepts any
+  codec ffmpeg can decode, and writes H.264.
 
 ### Notes on cropping
 
@@ -160,7 +174,7 @@ python3 video_cleanup_gui.py
 ```
 
 1. Set the **options** you want in the top panel: keyframe cuts, skip start / skip end
-   (tick the box and enter seconds), include subtitles, include subfolders, crop (pixels for the left, right, top and bottom edges; the whole video is then re-encoded and the list shows its progress).
+   (tick the box and enter seconds), include subtitles, include subfolders, re-encode the whole video, quality (CRF), crop (pixels for the left, right, top and bottom edges; the whole video is then re-encoded and the list shows its progress).
 2. Click **Add files…** or **Add folder…**. The chosen items are added to the batch list
    **with a snapshot of those options**, so different items can have different options.
    Folders are expanded into individual files when added.

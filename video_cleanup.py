@@ -11,16 +11,18 @@ Usage:
     video_cleanup.py INPUT [INPUT ...] [-o OUTDIR] [-r] [--subtitles]
                  [--skip-start SEC] [--skip-end SEC] [--keyframe-cuts]
                  [--crop-left PX] [--crop-right PX] [--crop-top PX] [--crop-bottom PX]
-                 [-p PATTERN] [--dry-run]
+                 [--reencode] [--quality CRF] [-p PATTERN] [--dry-run]
 
 INPUT is a video file, or a folder (video files directly inside it; with -r also all
 subfolders). Output is written as "<name> (no ads).mp4" (or "<name> (trimmed).mp4"
 when no ad was removed) beside the input, or in OUTDIR (keeping the subfolder layout
-with -r; "<name> (cropped).mp4" if only a crop was done). An existing file is never
-overwritten: " (1)", " (2)" ... is appended. Requires ffmpeg and ffprobe on PATH.
+with -r; "<name> (cropped).mp4" / "<name> (reencoded).mp4" if only that was done). An
+existing file is never overwritten: " (1)", " (2)" ... is appended. Requires ffmpeg and
+ffprobe on PATH.
 
-Cropping (--crop-left/right/top/bottom, in pixels) re-encodes the whole video (libx264,
-CRF 18), so it takes minutes instead of seconds; the audio is still copied.
+Cropping (--crop-left/right/top/bottom, in pixels) and --reencode re-encode the whole video
+(libx264, CRF 18 unless --quality says otherwise), so they take minutes instead of
+seconds; the audio is still copied.
 
 The functions here are also used by video_cleanup_gui.py.
 """
@@ -38,8 +40,8 @@ from pathlib import Path
 
 DEFAULT_PATTERN = r"^\s*ad(vert(isement|ising)?)?s?\s*$"
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv"}
-OUT_SUFFIXES = (" (no ads)", " (trimmed)", " (cropped)")
-OUT_RX = re.compile(r" \((no ads|trimmed|cropped)\)( \(\d+\))?$")   # names we produce ourselves
+OUT_SUFFIXES = (" (no ads)", " (trimmed)", " (cropped)", " (reencoded)")
+OUT_RX = re.compile(r" \((no ads|trimmed|cropped|reencoded)\)( \(\d+\))?$")   # names we produce ourselves
 TEXT_SUB_CODECS = {"mov_text", "subrip", "srt", "ass", "ssa", "webvtt", "text"}
 EPS = 0.005   # seconds of slack around keyframe boundaries
 BASE = 1.0    # pieces are written BASE seconds late so no timestamp goes negative
@@ -66,6 +68,8 @@ class Options:
     crop_right: int = 0
     crop_top: int = 0
     crop_bottom: int = 0
+    reencode: bool = False        # re-encode the whole video (always done when cropping)
+    quality: int | None = None    # x264 CRF 0-51 (lower = better, bigger); None = automatic
 
     @property
     def crop_active(self):
@@ -346,12 +350,15 @@ def build_subtitles(src, ranges, tmp, log):
 # ---------------------------------------------------------------- cutting
 
 def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, crop_vf=None,
-                 progress=None):
+                 progress=None, whole=False, quality=None):
     """Cut the kept ranges into a video track and an audio track (lists of MPEG-TS
     pieces whose timestamps are the originals minus the ad time removed before them).
-    With crop_vf every kept range is re-encoded through that crop filter (one pass, cut
-    exactly); progress(fraction) is then called as it goes. Returns (video, audio pieces)."""
-    if exact and not crop_vf and vinfo.get("codec_name") != "h264":
+    With whole=True (or a crop_vf) every kept range is re-encoded in one pass, through the
+    crop filter if there is one, cut exactly; progress(fraction) is then called as it goes.
+    quality is the x264 CRF (automatic: 18 for a whole video, 14 for the short stretches
+    next to cuts). Returns (video, audio pieces)."""
+    whole = whole or bool(crop_vf)
+    if exact and not whole and vinfo.get("codec_name") != "h264":
         log(f"    warning: video is {vinfo.get('codec_name')}, not h264; "
             "cutting on keyframes instead")
         exact = False
@@ -373,9 +380,9 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, crop_vf=None,
         vsegs.append(f)
 
     # short stretches next to cuts: slow preset, very high quality (they are tiny);
-    # a whole cropped video: medium preset, CRF 18 (visually lossless, much faster)
-    enc = ["-c:v", "libx264", "-preset", "medium" if crop_vf else "slow",
-           "-crf", "18" if crop_vf else "14",
+    # a whole video: medium preset, CRF 18 (visually near-lossless, much faster)
+    crf = quality if quality is not None else (18 if whole else 14)
+    enc = ["-c:v", "libx264", "-preset", "medium" if whole else "slow", "-crf", str(crf),
            "-pix_fmt", vinfo.get("pix_fmt", "yuv420p"), "-fps_mode", "passthrough"]
     if vinfo.get("profile", "").lower() in ("baseline", "main", "high"):
         enc += ["-profile:v", vinfo["profile"].lower()]
@@ -389,7 +396,7 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, crop_vf=None,
         f = tmp / f"v{len(vsegs):03d}.ts"
         args = [*common(start, length), "-i", str(src), "-map", "0:v:0", "-an",
                 *(["-vf", vf] if vf else []), *enc, *stamps(), str(f)]
-        if vf and progress:
+        if whole and progress:
             run_ffmpeg_progress(*args, on_time=lambda t: progress(
                 min((done + min(t, length)) / total, 1.0)))
         else:
@@ -408,9 +415,10 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, crop_vf=None,
         prev_end = e
         audio_copy(s, e)                        # audio is cut by its own timestamps
 
-        if crop_vf:                             # cropping re-encodes everything, so the
-            log(f"    cropping + re-encoding {s:.1f} -> {e:.1f} ({e - s:.0f}s) ...")
-            video_encode(s, e - s, crop_vf)     # cut is exact here too
+        if whole:                               # re-encoding everything, so the cut is
+            log(f"    re-encoding {s:.1f} -> {e:.1f} ({e - s:.0f}s)"   # exact here too
+                + (" with crop" if crop_vf else "") + f", CRF {crf} ...")
+            video_encode(s, e - s, crop_vf)
             done += e - s
             if progress:
                 progress(min(done / total, 1.0))
@@ -453,13 +461,15 @@ def process(src, outdir, opts, log=print, progress=None):
     is_ad = lambda title: bool(rx.search(title))
     chapters, duration = get_chapters(src)
     ads = [(s, e, t) for s, e, t in chapters if is_ad(t)]
-    if not ads and not opts.skip_start and not opts.skip_end and not opts.crop_active:
+    if (not ads and not opts.skip_start and not opts.skip_end and not opts.crop_active
+            and not opts.reencode):
         log(f"{src.name}: no advertisement chapters, skipping")
         return "skipped", "no advertisement chapters"
     vinfo = probe_video(src)
     crop_vf, crop_size = (crop_filter(opts, vinfo, log) if opts.crop_active else (None, None))
-    if crop_vf and not opts.exact:
-        log("    note: cropping re-encodes the video, and its cuts are exact (keyframe cuts "
+    whole = opts.reencode or bool(crop_vf)       # the whole video is re-encoded
+    if whole and not opts.exact:
+        log("    note: the whole video is re-encoded, and its cuts are exact (keyframe cuts "
             "are not used)")
 
     ranges = keep_ranges(chapters, is_ad, duration)
@@ -487,7 +497,10 @@ def process(src, outdir, opts, log=print, progress=None):
         + f"; removing {removed:.1f}s, keeping {len(ranges)} segment(s)")
     if crop_vf:
         log(f"    crop: {vinfo['width']}x{vinfo['height']} -> {crop_size[0]}x{crop_size[1]} "
-            f"({crop_vf}); the whole video is re-encoded, which takes a while")
+            f"({crop_vf})")
+    if whole:
+        crf = opts.quality if opts.quality is not None else 18
+        log(f"    the whole video will be re-encoded (CRF {crf}), which takes a while")
     if opts.dry_run:
         for s, e in ranges:
             first_is_key, k = head_info(src, s)
@@ -497,13 +510,14 @@ def process(src, outdir, opts, log=print, progress=None):
         return "planned", None
 
     outdir.mkdir(parents=True, exist_ok=True)
-    suffix = OUT_SUFFIXES[0] if ads else OUT_SUFFIXES[2] if crop_vf else OUT_SUFFIXES[1]
+    suffix = (OUT_SUFFIXES[0] if ads else OUT_SUFFIXES[2] if crop_vf
+              else OUT_SUFFIXES[3] if opts.reencode else OUT_SUFFIXES[1])
     dst = unique_path(outdir / f"{src.stem}{suffix}.mp4")
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
             tmp = Path(tmpname)
             vsegs, asegs = build_tracks(src, ranges, tmp, opts.exact, vinfo, content_end,
-                                        log, crop_vf, progress)
+                                        log, crop_vf, progress, whole, opts.quality)
             subs = build_subtitles(src, ranges, tmp, log) if opts.subtitles else []
             if opts.subtitles and not subs:
                 log("    note: no text subtitle track found")
@@ -559,6 +573,13 @@ def gather_inputs(paths, recursive=False):
     return items
 
 
+def crf_value(text):
+    value = int(text)
+    if not 0 <= value <= 51:
+        raise argparse.ArgumentTypeError("must be between 0 and 51")
+    return value
+
+
 def nonneg_int(text):
     value = int(text)
     if value < 0:
@@ -585,6 +606,13 @@ def main():
         ap.add_argument(f"--crop-{side}", type=nonneg_int, default=0, metavar="PX",
                         help=f"crop PX pixels from the {side} edge (re-encodes the whole video)"
                         if side == "left" else f"crop PX pixels from the {side} edge")
+    ap.add_argument("--reencode", action="store_true",
+                    help="re-encode the whole video (libx264) instead of copying it; "
+                         "slow, but the cuts are exact and the quality is uniform")
+    ap.add_argument("--quality", type=crf_value, metavar="CRF",
+                    help="x264 quality for everything that is re-encoded, 0-51: lower is "
+                         "better and bigger (18 near-lossless, 23 x264's default). "
+                         "Default: 18 for a whole video, 14 next to cuts")
     ap.add_argument("--keyframe-cuts", action="store_true",
                     help="never re-encode; cut ads on keyframes (a bit of ad may remain)")
     ap.add_argument("-p", "--pattern", default=DEFAULT_PATTERN,
@@ -602,10 +630,11 @@ def main():
                    skip_end=args.skip_end, subtitles=args.subtitles,
                    pattern=args.pattern, dry_run=args.dry_run,
                    crop_left=args.crop_left, crop_right=args.crop_right,
-                   crop_top=args.crop_top, crop_bottom=args.crop_bottom)
+                   crop_top=args.crop_top, crop_bottom=args.crop_bottom,
+                   reencode=args.reencode, quality=args.quality)
     try:
         re.compile(opts.pattern)
-        check_dependencies(opts.exact or opts.crop_active)
+        check_dependencies(opts.exact or opts.crop_active or opts.reencode)
     except re.error as e:
         sys.exit(f"error: bad --pattern regex: {e}")
     except DependencyError as e:
