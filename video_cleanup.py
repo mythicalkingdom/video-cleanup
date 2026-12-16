@@ -49,7 +49,7 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-__version__ = "1.2.0"      # the one place the version is set; releases are tagged v<this>
+__version__ = "1.2.1"      # the one place the version is set; releases are tagged v<this>
 DEFAULT_PATTERN = r"^\s*ad(vert(isement|ising)?)?s?\s*$"
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv"}
 PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow",
@@ -839,9 +839,46 @@ def is_dvd_source(path):
     try:
         if p.is_dir():
             return (p / "VIDEO_TS").is_dir() or p.name.upper() == "VIDEO_TS"
+        if os.name == "nt" and re.fullmatch(r"[A-Za-z]:[\\/]?", str(path)):
+            return True
         return p.suffix.lower() == ".iso" or stat.S_ISBLK(p.stat().st_mode)
     except OSError:
         return False
+
+
+def optical_drives():
+    """Optical drives of this computer as [(path, description, has_disc)]: /dev/sr0 and so
+    on on Linux, drive letters such as D: on Windows (the Windows part is untested)."""
+    found = []
+    if os.name == "nt":
+        try:
+            import ctypes
+            mask = ctypes.windll.kernel32.GetLogicalDrives()
+            for i in range(26):
+                letter = chr(65 + i) + ":"
+                if mask >> i & 1 and ctypes.windll.kernel32.GetDriveTypeW(letter + "\\") == 5:
+                    found.append((letter + "\\", "optical drive",
+                                  os.path.isdir(letter + "\\VIDEO_TS")))
+        except (AttributeError, OSError):
+            pass
+        return found
+    for dev in sorted(Path("/dev").glob("sr[0-9]*")):
+        try:
+            if not stat.S_ISBLK(dev.stat().st_mode):
+                continue
+            sysdir = Path("/sys/block") / dev.name
+            try:
+                model = " ".join((sysdir / "device/model").read_text().split())
+            except OSError:
+                model = ""
+            try:
+                has_disc = int((sysdir / "size").read_text()) > 0
+            except (OSError, ValueError):
+                has_disc = True
+            found.append((str(dev), model or "optical drive", has_disc))
+        except OSError:
+            continue
+    return found
 
 
 def dvd_root(path):
@@ -850,9 +887,32 @@ def dvd_root(path):
     return p.parent if p.is_dir() and p.name.upper() == "VIDEO_TS" else p
 
 
+def is_drive(path):
+    """A physical drive (/dev/sr0, D:\\), as opposed to an image or a folder."""
+    p = Path(path)
+    return bool(re.fullmatch(r"[A-Za-z]:[\\/]?", str(path))) if os.name == "nt" \
+        else p.exists() and not p.is_file() and not p.is_dir()
+
+
+@functools.lru_cache(maxsize=None)
 def dvd_name(path):
+    """A name for the disc: the file or folder name, or a drive's volume label."""
     p = dvd_root(path)
+    if is_drive(p):
+        label = ""
+        if os.name != "nt":
+            try:
+                label = _run(["lsblk", "-dno", "LABEL", str(p)], timeout=10).strip()
+            except (ProcessingError, subprocess.TimeoutExpired, OSError):
+                pass
+        label = re.sub(r'[\\/:*?"<>|]+', "_", label).strip()
+        return label or "DVD"
     return p.name if p.is_dir() and p.name else p.stem or str(p)
+
+
+def dvd_outdir(path):
+    """Where results go by default: beside an image or folder, in the home folder for a drive."""
+    return Path.home() if is_drive(path) else dvd_root(path).parent
 
 
 def dvd_in_args(source, title):
@@ -1206,7 +1266,7 @@ def main():
             ok = False
             continue
         for number in numbers:
-            outdir = args.outdir or dvd_root(disc).parent
+            outdir = args.outdir or dvd_outdir(disc)
             try:
                 process_dvd(disc, number, outdir, opts)
             except ProcessingError as e:

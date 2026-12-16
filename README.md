@@ -53,7 +53,7 @@ release; the workflow can also be started by hand from the Actions tab.
 Debian, Ubuntu and derivatives can install the `.deb` from the releases page:
 
 ```
-sudo apt install ./video-cleanup_1.2.0_all.deb
+sudo apt install ./video-cleanup_1.2.1_all.deb
 ```
 
 It pulls in Python 3, Tk and ffmpeg, adds a "Video Cleanup" menu entry, and installs two
@@ -198,7 +198,10 @@ error and leaves no partial output behind; the rest of the batch still runs.
 
 ### Notes on DVDs
 
-Give an `.iso` image, a folder that holds `VIDEO_TS`, or a drive in place of a video file. A
+Give an `.iso` image, a folder that holds `VIDEO_TS`, or a drive (such as `/dev/sr0`) in place
+of a video file. The window's **Add DVD…** menu lists the drives it finds. Results from a
+drive go to your home folder unless you choose an output folder, and are named after the
+disc's volume label. A
 DVD is always re-encoded to an MP4 (there are no ads to cut), named
 `<disc> - title NN.mp4`:
 
@@ -215,8 +218,8 @@ DVD is always re-encoded to an MP4 (there are no ads to cut), named
   over 10 seconds; this program turns that off for DVDs.
 - It needs ffmpeg 7.1 or newer built with libdvdnav and libdvdread (check with
   `ffmpeg -demuxers | grep dvdvideo`). Copy-protected commercial discs also need libdvdcss,
-  which is not included, and this program does not try to get around the protection. Not
-  tried with a physical drive.
+  which is not included, and this program does not try to get around the protection. A
+  physical drive was tried on Linux only.
 - A truncated or damaged image lists only the titles that can be read.
 
 ### Notes on the skip options
@@ -322,7 +325,7 @@ mk_ssh project. The window icon is `video_cleanup.png` next to `video_cleanup_gu
 
 The version is set in one place: `__version__` in `video_cleanup.py`. It is shown under the
 title in the window, printed by `video-cleanup-cli --version`, and used for the installer and
-the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.2.0`) and
+the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.2.1`) and
 push the tag. The release workflow builds the Windows exe and installer and the `.deb`, and
 fails if the tag and `__version__` differ.
 

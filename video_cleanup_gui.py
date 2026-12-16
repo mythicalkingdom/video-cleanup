@@ -800,6 +800,13 @@ class App:
     def add_dvd(self):
         menu = tk.Menu(self.root, tearoff=0, bg="white", fg=TEXT, activebackground=SELECT,
                        activeforeground="white", relief=tk.FLAT, font=(self.ui, 10))
+        for dev, model, has_disc in video_cleanup.optical_drives():
+            menu.add_command(
+                label=f"Drive {dev} ({model}{'' if has_disc else ', no disc'})",
+                state="normal" if has_disc else "disabled",
+                command=lambda d=dev: self.scan_dvd(d))
+        if menu.index("end") is not None:
+            menu.add_separator()
         menu.add_command(label="Disc image (.iso)…", command=lambda: self.scan_dvd(
             filedialog.askopenfilename(title="Choose a DVD image", initialdir=self.initial_dir(),
                                        filetypes=[("DVD images", "*.iso"), ("All files", "*.*")])))
@@ -817,8 +824,9 @@ class App:
             messagebox.showerror("Not a DVD", "That is not a DVD image or a folder holding "
                                  "VIDEO_TS.", parent=self.root)
             return
-        self.settings["input_dir"] = str(src.parent)
-        self.save_settings()
+        if src.is_file() or src.is_dir():              # not for a drive
+            self.settings["input_dir"] = str(src.parent)
+            self.save_settings()
         self.btn_dvd.configure(state="disabled")
         self.set_summary("Reading the disc…")
 
@@ -1024,7 +1032,7 @@ class App:
             try:
                 log = lambda m: self.q.put(("log", m))
                 if item.get("title"):
-                    outdir = outroot or video_cleanup.dvd_root(item["src"]).parent
+                    outdir = outroot or video_cleanup.dvd_outdir(item["src"])
                     kind, detail = video_cleanup.process_dvd(
                         item["src"], item["title"], outdir, item["opts"], log=log,
                         progress=report)
