@@ -4,7 +4,7 @@
 
 #define MyAppName "Video Cleanup"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.1.0"      ; normally passed in: ISCC /DMyAppVersion=<__version__>
 #endif
 #define MyAppPublisher "mythicalkingdom"
 #define MyAppURL "https://github.com/mythicalkingdom/video-cleanup"

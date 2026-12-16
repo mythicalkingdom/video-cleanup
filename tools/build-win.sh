@@ -45,7 +45,8 @@ if [ "$1" = installer ]; then
   ISCC=${ISCC:-$(ls -d "$INNO_PREFIX"/drive_c/Program\ Files/Inno\ Setup*/ISCC.exe "$INNO_PREFIX"/drive_c/Program\ Files\ \(x86\)/Inno\ Setup*/ISCC.exe 2>/dev/null | tail -1)}
   [ -n "$ISCC" ] || { echo "Inno Setup not found under wine ($INNO_PREFIX); install it there or set ISCC and INNO_PREFIX" >&2; exit 1; }
   echo "== Inno Setup: $ISCC"
-  WINEPREFIX=$INNO_PREFIX wine "$ISCC" video_cleanup.iss 2>&1 | tail -4
+  VERSION=$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' video_cleanup.py | head -1)
+  WINEPREFIX=$INNO_PREFIX wine "$ISCC" "/DMyAppVersion=$VERSION" video_cleanup.iss 2>&1 | tail -4
   [ -f dist/installer/VideoCleanup_setup.exe ] || { echo "the installer was not produced" >&2; exit 1; }
   echo "dist/installer/VideoCleanup_setup.exe  ($(du -h dist/installer/VideoCleanup_setup.exe | cut -f1))"
 fi

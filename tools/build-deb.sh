@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build a Debian/Ubuntu package: dist/video-cleanup_<version>_all.deb
 #
-#   tools/build-deb.sh            # version taken from video_cleanup.iss
+#   tools/build-deb.sh            # version taken from __version__ in video_cleanup.py
 #   tools/build-deb.sh 1.1.0      # or give it
 #
 # Needs dpkg-deb (and fakeroot, if you are not root). Installs the two scripts under
@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-VERSION="${1:-$(sed -n 's/^ *#define MyAppVersion "\(.*\)"/\1/p' video_cleanup.iss | head -1)}"
+VERSION="${1:-$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' video_cleanup.py | head -1)}"
 [[ "$VERSION" =~ ^[0-9][0-9A-Za-z.+~-]*$ ]] || { echo "bad version: '$VERSION'" >&2; exit 1; }
 PKG=video-cleanup
 ROOT="$(mktemp -d)"; trap 'rm -rf "$ROOT"' EXIT

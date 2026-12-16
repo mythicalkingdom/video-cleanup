@@ -53,7 +53,7 @@ release; the workflow can also be started by hand from the Actions tab.
 Debian, Ubuntu and derivatives can install the `.deb` from the releases page:
 
 ```
-sudo apt install ./video-cleanup_1.0.0_all.deb
+sudo apt install ./video-cleanup_1.1.0_all.deb
 ```
 
 It pulls in Python 3, Tk and ffmpeg, adds a "Video Cleanup" menu entry, and installs two
@@ -275,6 +275,14 @@ mk_ssh project. The window icon is `video_cleanup.png` next to `video_cleanup_gu
   timestamps on H.264/AAC files with chapter-marked ads and by listening to two of them; if you hit a
   file where audio and video drift, please keep it as a test case.
 - The output is always `.mp4`.
+
+## Making a release
+
+The version is set in one place: `__version__` in `video_cleanup.py`. It is shown under the
+title in the window, printed by `video-cleanup-cli --version`, and used for the installer and
+the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.1.0`) and
+push the tag. The release workflow builds the Windows exe and installer and the `.deb`, and
+fails if the tag and `__version__` differ.
 
 ## License
 

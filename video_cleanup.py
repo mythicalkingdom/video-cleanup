@@ -40,6 +40,7 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+__version__ = "1.1.0"      # the one place the version is set; releases are tagged v<this>
 DEFAULT_PATTERN = r"^\s*ad(vert(isement|ising)?)?s?\s*$"
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv"}
 PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow",
@@ -793,6 +794,7 @@ def nonneg_int(text):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"video-cleanup {__version__}")
     ap.add_argument("inputs", nargs="+", type=Path, metavar="INPUT",
                     help="video file, or folder containing video files")
     ap.add_argument("-o", "--output-dir", "--outdir", dest="outdir", type=Path,

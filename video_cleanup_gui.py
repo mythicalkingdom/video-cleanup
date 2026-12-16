@@ -364,6 +364,8 @@ class App:
         head.pack(fill=tk.X, pady=(0, 8))
         tk.Label(head, text="Video Cleanup", font=(ui, 18), fg=PRIMARY, bg="white"
                  ).pack(side=tk.LEFT)
+        tk.Label(head, text=f"version {video_cleanup.__version__}", font=(ui, 10), fg=MUTED,
+                 bg="white").pack(side=tk.LEFT, padx=(12, 0), pady=(8, 0))
         self.btn_close = self.button(head, "Close", self.on_close)
         self.btn_close.pack(side=tk.RIGHT)
 
