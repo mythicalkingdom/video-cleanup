@@ -150,3 +150,7 @@ mk_ssh project. To give the window an icon, put a PNG named `video_cleanup.png` 
   timestamps on Tubi-style H.264/AAC files and by listening to two of them; if you hit a
   file where audio and video drift, please keep it as a test case.
 - The output is always `.mp4`.
+
+## License
+
+GNU General Public License v3.0. See [LICENSE](LICENSE).
