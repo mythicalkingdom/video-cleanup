@@ -6,7 +6,7 @@
 #
 # Needs dpkg-deb (and fakeroot, if you are not root). Installs the two scripts under
 # /usr/lib/video-cleanup, the commands `video-cleanup` (GUI) and `video-cleanup-cli`,
-# a menu entry and the icon. Depends on python3, python3-tk and ffmpeg.
+# man pages, a menu entry and the icon. Depends on python3, python3-tk and ffmpeg.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -38,6 +38,12 @@ Terminal=false
 Categories=AudioVideo;Video;
 Keywords=video;ads;advertisement;cut;crop;ffmpeg;
 DESKTOP
+
+install -d "$STAGE/usr/share/man/man1"
+for page in man/*.1; do
+    gzip -9n -c "$page" > "$STAGE/usr/share/man/man1/$(basename "$page").gz"
+    chmod 644 "$STAGE/usr/share/man/man1/$(basename "$page").gz"
+done
 
 install -m 644 README.md "$DOC/README.md"
 cat > "$DOC/copyright" <<'COPYRIGHT'

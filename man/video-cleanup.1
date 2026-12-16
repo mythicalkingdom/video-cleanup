@@ -1,0 +1,53 @@
+.TH VIDEO-CLEANUP 1 "December 2026" "Video Cleanup" "User Commands"
+.SH NAME
+video-cleanup \- window for removing advertisement chapters from MP4 files
+.SH SYNOPSIS
+.B video-cleanup
+.SH DESCRIPTION
+.B video-cleanup
+opens a window around
+.BR video-cleanup-cli (1).
+Add files or whole folders to a batch list, choose the options, and press
+.BR Start .
+The batch runs in the background and the list shows the status of each item.
+.SS Options panel
+The options are applied to the items added after they are set, so different items in one
+batch can have different options.
+.TP
+.B Keyframe cuts only
+Never re-encode; a little of an advertisement may remain.
+.TP
+.B Skip start, Skip end
+Tick the box and enter a number of seconds to drop from the start or the end, cutting at
+the nearest keyframe.
+.TP
+.B Include subtitles
+Carry text subtitles over, re-timed.
+.TP
+.B Include subfolders
+For folders, also process the subfolders.
+.TP
+.B Crop (pixels)
+Pixels to remove from the left, right, top and bottom edges.
+This re-encodes the whole video, which takes a while; the list shows a percentage.
+.TP
+.B Re-encode the whole video
+Re-encode everything instead of copying it.
+.TP
+.B Quality (CRF)
+x264 quality from 0 to 51; lower is better and bigger.
+The default is 18 for a whole video and 14 next to cuts.
+.SS Output
+The output folder is set under the list.
+When it is empty each result is saved next to its original.
+Existing files are never overwritten; a number is added to the name.
+.SH FILES
+.TP
+.I ~/.video_cleanup_gui.json
+Remembered folders and entered values.
+.SH SEE ALSO
+.BR video-cleanup-cli (1)
+.PP
+https://github.com/mythicalkingdom/video-cleanup
+.SH LICENSE
+GNU General Public License, version 3 or later.

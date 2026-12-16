@@ -1,0 +1,159 @@
+.TH VIDEO-CLEANUP-CLI 1 "December 2026" "Video Cleanup" "User Commands"
+.SH NAME
+video-cleanup-cli \- remove advertisement chapters from MP4 files without re-encoding them
+.SH SYNOPSIS
+.B video-cleanup-cli
+.RI [ OPTIONS ]
+.IR INPUT " [" INPUT ...]
+.SH DESCRIPTION
+.B video-cleanup-cli
+finds the chapters in each MP4 file whose title marks an advertisement and writes a new
+file without them.
+Video and audio are stream-copied, except for the short stretch
+(usually well under a second) between a cut and the nearest keyframe, which is
+re-encoded so that the cut is exact.
+Audio and video stay in sync, and text subtitles can be carried over.
+.PP
+.I INPUT
+is a video file, or a folder.
+A folder contributes the video files directly inside it, and with
+.B \-r
+all video files in its subfolders as well.
+.PP
+Files without advertisement chapters are skipped, unless a skip, crop or re-encode option
+is given.
+.SS Output names
+The result is written beside the input, or in
+.BR \-\-output\-dir ,
+as
+.RI \(lq NAME " (no ads).mp4\(rq."
+If no advertisement was removed it is
+.RI \(lq NAME " (trimmed).mp4\(rq,"
+or
+.RI \(lq NAME " (cropped).mp4\(rq"
+or
+.RI \(lq NAME " (reencoded).mp4\(rq"
+when only a crop or only a re-encode was done.
+An existing file is never overwritten: \(lq (1)\(rq, \(lq (2)\(rq and so on is appended.
+A failed run removes its partial output.
+.SH OPTIONS
+.TP
+.BR \-o ", " \-\-output\-dir " " \fIOUTDIR\fR
+Write the results in
+.I OUTDIR
+(created if needed) instead of beside each input.
+With
+.B \-r
+the subfolder layout is kept.
+.TP
+.B \-r\fR, \fB\-\-recursive
+Also process video files in subfolders of any folder given.
+.TP
+.B \-\-subtitles
+Carry text subtitle tracks into the output, re-timed to match the cuts.
+Cues inside a removed advertisement are dropped.
+.TP
+.BI \-\-skip\-start " SEC"
+Drop the first
+.I SEC
+seconds, cutting at the nearest keyframe (nothing is re-encoded for this).
+.TP
+.BI \-\-skip\-end " SEC"
+Drop the last
+.I SEC
+seconds, cutting at the nearest keyframe.
+.TP
+.BI \-\-crop\-left " PX"
+.TQ
+.BI \-\-crop\-right " PX"
+.TQ
+.BI \-\-crop\-top " PX"
+.TQ
+.BI \-\-crop\-bottom " PX"
+Remove
+.I PX
+pixels from that edge of the picture.
+Left and top are rounded down to even numbers, and one more pixel is taken from the right
+or bottom if the resulting size would be odd, because H.264 with 4:2:0 chroma needs even
+dimensions; a note says so when this happens.
+Cropping re-encodes the whole video.
+.TP
+.B \-\-reencode
+Re-encode the whole video (libx264) instead of copying it.
+This is slow, but the cuts are exact and the quality is uniform.
+Implied by any crop.
+Audio is still copied.
+.TP
+.BI \-\-quality " CRF"
+x264 quality for everything that is re-encoded, from 0 to 51.
+Lower is better and bigger; each step of about 6 roughly halves or doubles the file size.
+Without this option a whole video is encoded at 18 (near-lossless) and the short
+stretches next to cuts at 14.
+.TP
+.B \-\-keyframe\-cuts
+Never re-encode: cut on keyframes, so a little of an advertisement may remain.
+Has no effect when the whole video is re-encoded.
+.TP
+.BR \-p ", " \-\-pattern " " \fIPATTERN\fR
+Case-insensitive regular expression for the titles of advertisement chapters.
+The default matches \(lqAd\(rq, \(lqAds\(rq, \(lqAdvert\(rq, \(lqAdvertisement\(rq and
+\(lqAdvertising\(rq, with optional spaces.
+.TP
+.BR \-n ", " \-\-dry\-run
+Show what would be kept, and the size after a crop, without writing anything.
+.TP
+.BR \-h ", " \-\-help
+Show a short help text and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+Every file was processed or skipped.
+.TP
+.B 1
+A file failed, or a required program is missing.
+.TP
+.B 2
+Invalid command-line arguments.
+.SH EXAMPLES
+Remove the advertisements from one file, writing the result next to it:
+.PP
+.RS
+.nf
+video-cleanup-cli "Some Movie.mp4"
+.fi
+.RE
+.PP
+Process a folder and its subfolders into another folder, with subtitles:
+.PP
+.RS
+.nf
+video-cleanup-cli -r --subtitles -o ~/cleaned ~/Videos
+.fi
+.RE
+.PP
+Drop a 5 second banner at the start, and crop 80 pixels from each side:
+.PP
+.RS
+.nf
+video-cleanup-cli --skip-start 5 --crop-left 80 --crop-right 80 clip.mp4
+.fi
+.RE
+.SH FILES
+.TP
+.I ~/.video_cleanup_gui.json
+Settings of the graphical program (not used by this command).
+.SH NOTES
+Advertisements are recognised by chapter titles, so a file without such chapters is
+skipped.
+.PP
+.B ffmpeg
+and
+.B ffprobe
+must be installed.
+.SH SEE ALSO
+.BR video-cleanup (1),
+.BR ffmpeg (1)
+.PP
+https://github.com/mythicalkingdom/video-cleanup
+.SH LICENSE
+GNU General Public License, version 3 or later.

@@ -58,6 +58,7 @@ sudo apt install ./video-cleanup_1.0.0_all.deb
 
 It pulls in Python 3, Tk and ffmpeg, adds a "Video Cleanup" menu entry, and installs two
 commands: `video-cleanup` (the window) and `video-cleanup-cli` (the command line).
+Both have man pages (`man video-cleanup-cli`); the sources are in `man/`.
 To build it yourself: `tools/build-deb.sh` (needs `dpkg-deb`; the result is in `dist/`).
 
 ## How it works
