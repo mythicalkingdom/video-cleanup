@@ -49,7 +49,7 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-__version__ = "1.2.1"      # the one place the version is set; releases are tagged v<this>
+__version__ = "1.2.2"      # the one place the version is set; releases are tagged v<this>
 DEFAULT_PATTERN = r"^\s*ad(vert(isement|ising)?)?s?\s*$"
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv"}
 PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow",
@@ -319,6 +319,7 @@ def detect_crop(src, vinfo, ranges, samples=20, log=None, in_args=()):
     trusted: (0, 0, 0, 0) comes back and log(message), if given, says what was found."""
     w0, h0 = int(vinfo["width"]), int(vinfo["height"])
     total = sum(e - s for s, e in ranges)
+    src = os.path.abspath(src)                    # ffmpeg runs in another folder below
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
         tmp, n = Path(tmpname), 0
         for i in range(samples):
@@ -338,6 +339,8 @@ def detect_crop(src, vinfo, ranges, samples=20, log=None, in_args=()):
                 continue                          # e.g. a seek past the last frame
             n = len(list(tmp.glob("f*.png")))
         if n < 2:
+            if log:
+                log("could not read enough pictures from the video to look for borders")
             return 0, 0, 0, 0
         err = None
         outliers = True                           # older ffmpeg builds lack max_outliers
@@ -615,6 +618,12 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
     done = 0.0                                   # seconds of kept video encoded so far
 
     def video_encode(start, length, vf=None):
+        # ffmpeg counts -t from the first frame it keeps, which is the first one at or after
+        # `start`, not `start` itself: measure from that frame so that the stretch ends
+        # before start+length and does not take in the frame that begins the next piece
+        first = [p[0] for p in video_packets(src, start, start + 1) if p[0] >= start - 1e-4]
+        if first:
+            length = max(start + length - min(first), 0.001)
         f = tmp / f"v{len(vsegs):03d}.ts"
         args = [*common(start, length), "-i", str(src), "-map", "0:v:0", "-an",
                 *(["-vf", vf] if vf else []), *enc, *stamps(), str(f)]
