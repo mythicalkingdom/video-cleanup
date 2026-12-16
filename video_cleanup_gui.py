@@ -28,7 +28,9 @@ def default_settings_path():
 
 SETTINGS_FILE = default_settings_path()
 LEGACY_SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"     # from before the rename
-DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5"}
+SIDES = ("left", "right", "top", "bottom")
+DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5",
+            **{f"crop_{side}": "0" for side in SIDES}}
 FILETYPES = [("Video files", "*.mp4 *.m4v *.mov *.mkv"), ("All files", "*.*")]
 PENDING = ("Queued", "Cancelled")           # statuses (or prefixes) that Start will run
 
@@ -180,7 +182,7 @@ class App:
         self.root = root
         root.title("Video Cleanup")
         # fit small laptop screens (e.g. 1366x768) as well as big ones
-        height = min(860, max(560, root.winfo_screenheight() - 90))
+        height = min(910, max(560, root.winfo_screenheight() - 90))
         root.geometry(f"920x{height}")
         root.minsize(780, min(720, height))
         root.configure(bg="white")
@@ -211,6 +213,8 @@ class App:
         self.v_end_on = tk.BooleanVar(value=False)
         self.v_start = tk.StringVar(value=self.settings["skip_start"])
         self.v_end = tk.StringVar(value=self.settings["skip_end"])
+        self.v_crop_on = tk.BooleanVar(value=False)
+        self.v_crop = {side: tk.StringVar(value=self.settings[f"crop_{side}"]) for side in SIDES}
         self.v_subs = tk.BooleanVar(value=False)
         self.v_recursive = tk.BooleanVar(value=False)
         self.v_output = tk.StringVar(value=self.settings["output_dir"])
@@ -305,6 +309,20 @@ class App:
         ttk.Checkbutton(opt, text="Include subfolders (for folders)",
                         variable=self.v_recursive).grid(
             row=3, column=2, columnspan=2, sticky="w", pady=2)
+        opt.columnconfigure(3, weight=1)        # extra width goes to the last column
+        crop = tk.Frame(opt, bg="white")
+        crop.grid(row=4, column=0, columnspan=4, sticky="w", pady=2)
+        self.cb_crop = ttk.Checkbutton(crop, text="Crop (pixels)", variable=self.v_crop_on)
+        self.cb_crop.pack(side=tk.LEFT, padx=(0, 8))
+        self.crop_entries = []
+        for side in SIDES:
+            tk.Label(crop, text=side.capitalize(), font=(self.ui, 10), fg=MUTED,
+                     bg="white").pack(side=tk.LEFT, padx=(6, 3))
+            entry = ttk.Entry(crop, textvariable=self.v_crop[side], width=5, font=(self.ui, 11))
+            entry.pack(side=tk.LEFT)
+            self.crop_entries.append(entry)
+        tk.Label(crop, text="re-encodes the whole video (slow)", font=(self.ui, 10),
+                 fg=MUTED, bg="white").pack(side=tk.LEFT, padx=(12, 0))
 
         # -- toolbar ----------------------------------------------------------
         bar = tk.Frame(main, bg="white")
@@ -387,7 +405,7 @@ class App:
         self.log.tag_configure("file", foreground=NAVY, font=(self.mono, 10))
         self.log.tag_configure("detail", foreground=MUTED)
 
-        for var in (self.v_start_on, self.v_end_on):
+        for var in (self.v_start_on, self.v_end_on, self.v_crop_on):
             var.trace_add("write", lambda *_: self.sync_entries())
         self.sync_entries()
 
@@ -403,6 +421,8 @@ class App:
     def sync_entries(self):
         self.start_entry.configure(state="normal" if self.v_start_on.get() else "disabled")
         self.end_entry.configure(state="normal" if self.v_end_on.get() else "disabled")
+        for entry in self.crop_entries:
+            entry.configure(state="normal" if self.v_crop_on.get() else "disabled")
 
     def check_tools(self):
         try:
@@ -417,6 +437,7 @@ class App:
             messagebox.showwarning("Exact cuts unavailable", str(e))
             self.v_keyframe.set(True)
             self.cb_keyframe.configure(state="disabled")
+            self.cb_crop.configure(state="disabled")      # cropping needs the same encoder
 
     # ------------------------------------------------------------ settings / log
 
@@ -424,6 +445,8 @@ class App:
         self.settings["output_dir"] = self.v_output.get().strip()
         self.settings["skip_start"] = self.v_start.get().strip() or DEFAULTS["skip_start"]
         self.settings["skip_end"] = self.v_end.get().strip() or DEFAULTS["skip_end"]
+        for side in SIDES:
+            self.settings[f"crop_{side}"] = self.v_crop[side].get().strip() or "0"
         try:
             SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
             SETTINGS_FILE.write_text(json.dumps(self.settings, indent=2))
@@ -433,7 +456,9 @@ class App:
     def log_line(self, text):
         """Append a line, coloured by what it says."""
         low = text.lower()
-        if "failed" in low or "error" in low:
+        if text.startswith("Finished"):
+            tag = "failed" if not text.endswith(" 0 failed") else "done"
+        elif "failed" in low or "error" in low:
             tag = "failed"
         elif low.lstrip().startswith("->"):
             tag = "done"
@@ -473,8 +498,22 @@ class App:
                                      f"Enter a number of seconds greater than 0 for skip {name}.")
                 return None
             secs.append(value)
-        return video_cleanup.Options(exact=not self.v_keyframe.get(), skip_start=secs[0],
-                                 skip_end=secs[1], subtitles=self.v_subs.get())
+        crop = dict.fromkeys(SIDES, 0)
+        if self.v_crop_on.get():
+            try:
+                for side in SIDES:
+                    crop[side] = int(self.v_crop[side].get().strip() or "0")
+                    if crop[side] < 0:
+                        raise ValueError
+                if not any(crop.values()):
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Invalid crop", "Enter whole numbers of pixels (0 or more) "
+                                     "for the crop sides, at least one above 0, or untick Crop.")
+                return None
+        return video_cleanup.Options(
+            exact=not self.v_keyframe.get(), skip_start=secs[0], skip_end=secs[1],
+            subtitles=self.v_subs.get(), **{f"crop_{side}": crop[side] for side in SIDES})
 
     @staticmethod
     def describe(opts, recursive):
@@ -483,6 +522,9 @@ class App:
             parts.append(f"skip start {opts.skip_start:g}s")
         if opts.skip_end:
             parts.append(f"skip end {opts.skip_end:g}s")
+        if opts.crop_active:
+            parts.append(f"crop L{opts.crop_left} R{opts.crop_right} "
+                         f"T{opts.crop_top} B{opts.crop_bottom}")
         if opts.subtitles:
             parts.append("subtitles")
         if recursive:
@@ -622,9 +664,18 @@ class App:
                 continue
             self.q.put(("status", iid, "Running…", None))
             outdir = outroot / item["rel"] if outroot else item["src"].parent
+            last_pct = [-1]
+
+            def report(fraction, iid=iid, last=last_pct):     # cropping takes minutes
+                pct = int(fraction * 100)
+                if pct != last[0]:
+                    last[0] = pct
+                    self.q.put(("status", iid, f"Running… {pct}%", None))
+
             try:
                 kind, detail = video_cleanup.process(item["src"], outdir, item["opts"],
-                                                 log=lambda m: self.q.put(("log", m)))
+                                                     log=lambda m: self.q.put(("log", m)),
+                                                     progress=report)
                 if kind == "done":
                     self.q.put(("status", iid, f"Done → {detail.name}", "done"))
                 else:

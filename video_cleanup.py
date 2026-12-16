@@ -10,13 +10,17 @@ little of the ad may remain). --skip-start/--skip-end always cut on a keyframe.
 Usage:
     video_cleanup.py INPUT [INPUT ...] [-o OUTDIR] [-r] [--subtitles]
                  [--skip-start SEC] [--skip-end SEC] [--keyframe-cuts]
+                 [--crop-left PX] [--crop-right PX] [--crop-top PX] [--crop-bottom PX]
                  [-p PATTERN] [--dry-run]
 
 INPUT is a video file, or a folder (video files directly inside it; with -r also all
 subfolders). Output is written as "<name> (no ads).mp4" (or "<name> (trimmed).mp4"
 when no ad was removed) beside the input, or in OUTDIR (keeping the subfolder layout
-with -r). An existing file is never overwritten: " (1)", " (2)" ... is appended.
-Requires ffmpeg and ffprobe on PATH.
+with -r; "<name> (cropped).mp4" if only a crop was done). An existing file is never
+overwritten: " (1)", " (2)" ... is appended. Requires ffmpeg and ffprobe on PATH.
+
+Cropping (--crop-left/right/top/bottom, in pixels) re-encodes the whole video (libx264,
+CRF 18), so it takes minutes instead of seconds; the audio is still copied.
 
 The functions here are also used by video_cleanup_gui.py.
 """
@@ -34,8 +38,8 @@ from pathlib import Path
 
 DEFAULT_PATTERN = r"^\s*ad(vert(isement|ising)?)?s?\s*$"
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv"}
-OUT_SUFFIXES = (" (no ads)", " (trimmed)")
-OUT_RX = re.compile(r" \((no ads|trimmed)\)( \(\d+\))?$")   # names we produce ourselves
+OUT_SUFFIXES = (" (no ads)", " (trimmed)", " (cropped)")
+OUT_RX = re.compile(r" \((no ads|trimmed|cropped)\)( \(\d+\))?$")   # names we produce ourselves
 TEXT_SUB_CODECS = {"mov_text", "subrip", "srt", "ass", "ssa", "webvtt", "text"}
 EPS = 0.005   # seconds of slack around keyframe boundaries
 BASE = 1.0    # pieces are written BASE seconds late so no timestamp goes negative
@@ -58,6 +62,14 @@ class Options:
     subtitles: bool = False       # carry text subtitles over, re-timed
     pattern: str = DEFAULT_PATTERN
     dry_run: bool = False
+    crop_left: int = 0            # pixels to remove from each side (re-encodes the whole video)
+    crop_right: int = 0
+    crop_top: int = 0
+    crop_bottom: int = 0
+
+    @property
+    def crop_active(self):
+        return bool(self.crop_left or self.crop_right or self.crop_top or self.crop_bottom)
 
 
 # ---------------------------------------------------------------- tools
@@ -129,6 +141,58 @@ def run_ffmpeg(*args, cwd=None):
     _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *args], cwd=cwd)
 
 
+_PROGRESS_KEYS = {"frame", "fps", "bitrate", "total_size", "out_time_us", "out_time_ms",
+                  "out_time", "dup_frames", "drop_frames", "speed", "progress"}
+
+
+def run_ffmpeg_progress(*args, on_time=None, cwd=None):
+    """Like run_ffmpeg, but calls on_time(seconds_of_output_done) while ffmpeg works."""
+    cmd = [find_tool("ffmpeg") or "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+           "-y", "-progress", "pipe:1", "-nostats", *args]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                         encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                         cwd=cwd, **_NO_WINDOW)
+    errors = []
+    for line in p.stdout:
+        key, _, value = line.strip().partition("=")
+        if key == "out_time_us":
+            try:
+                if on_time:
+                    on_time(int(value) / 1e6)
+            except ValueError:
+                pass                       # "N/A" before the first frame
+        elif key not in _PROGRESS_KEYS and not key.startswith("stream_") and line.strip():
+            errors.append(line.strip())
+    if p.wait():
+        raise ProcessingError("ffmpeg failed: " + ("\n".join(errors[-8:])[-600:] or
+                                                   f"exit code {p.returncode}"))
+
+
+def crop_filter(opts, vinfo, log):
+    """(ffmpeg crop filter, (width, height)) for the pixel crops. The left/top crop is
+    rounded down to an even number and the result is made even in size, as the 4:2:0
+    pixel format H.264 needs."""
+    w0, h0 = int(vinfo.get("width") or 0), int(vinfo.get("height") or 0)
+    if not (w0 and h0):
+        raise ProcessingError("can't read the video size to crop it")
+    l, r, t, b = opts.crop_left, opts.crop_right, opts.crop_top, opts.crop_bottom
+    if l % 2 or t % 2:
+        l, t = l - l % 2, t - t % 2
+        log(f"    note: left/top crop rounded down to even numbers ({l}, {t}) "
+            "(chroma subsampling)")
+    w, h = w0 - l - r, h0 - t - b
+    if w % 2:
+        r, w = r + 1, w - 1
+        log("    note: one more pixel cropped from the right (the width must be even)")
+    if h % 2:
+        b, h = b + 1, h - 1
+        log("    note: one more pixel cropped from the bottom (the height must be even)")
+    if w < 16 or h < 16:
+        raise ProcessingError(f"that crop leaves too little picture (width {max(w, 0)}, "
+                              f"height {max(h, 0)} from {w0}x{h0})")
+    return f"crop={w}:{h}:{l}:{t}", (w, h)
+
+
 # ---------------------------------------------------------------- probing
 
 def get_chapters(path):
@@ -141,7 +205,8 @@ def get_chapters(path):
 
 def probe_video(path):
     out = _run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                "stream=codec_name,profile,level,pix_fmt", "-of", "json", str(path)])
+                "stream=codec_name,profile,level,pix_fmt,width,height", "-of", "json",
+                str(path)])
     streams = json.loads(out)["streams"]
     if not streams:
         raise ProcessingError("no video stream found")
@@ -280,11 +345,13 @@ def build_subtitles(src, ranges, tmp, log):
 
 # ---------------------------------------------------------------- cutting
 
-def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log):
+def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, crop_vf=None,
+                 progress=None):
     """Cut the kept ranges into a video track and an audio track (lists of MPEG-TS
     pieces whose timestamps are the originals minus the ad time removed before them).
-    Returns (video_pieces, audio_pieces)."""
-    if exact and vinfo.get("codec_name") != "h264":
+    With crop_vf every kept range is re-encoded through that crop filter (one pass, cut
+    exactly); progress(fraction) is then called as it goes. Returns (video, audio pieces)."""
+    if exact and not crop_vf and vinfo.get("codec_name") != "h264":
         log(f"    warning: video is {vinfo.get('codec_name')}, not h264; "
             "cutting on keyframes instead")
         exact = False
@@ -305,17 +372,28 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log):
                    "-c:v", "copy", "-bsf:v", "h264_mp4toannexb", *stamps(), str(f))
         vsegs.append(f)
 
-    enc = ["-c:v", "libx264", "-preset", "slow", "-crf", "14",
+    # short stretches next to cuts: slow preset, very high quality (they are tiny);
+    # a whole cropped video: medium preset, CRF 18 (visually lossless, much faster)
+    enc = ["-c:v", "libx264", "-preset", "medium" if crop_vf else "slow",
+           "-crf", "18" if crop_vf else "14",
            "-pix_fmt", vinfo.get("pix_fmt", "yuv420p"), "-fps_mode", "passthrough"]
     if vinfo.get("profile", "").lower() in ("baseline", "main", "high"):
         enc += ["-profile:v", vinfo["profile"].lower()]
     if str(vinfo.get("level", "")).isdigit() and int(vinfo["level"]) > 0:
         enc += ["-level:v", str(int(vinfo["level"]) / 10)]
 
-    def video_encode(start, length):
+    total = sum(e - s for s, e in ranges) or 1.0
+    done = 0.0                                   # seconds of kept video encoded so far
+
+    def video_encode(start, length, vf=None):
         f = tmp / f"v{len(vsegs):03d}.ts"
-        run_ffmpeg(*common(start, length), "-i", str(src), "-map", "0:v:0", "-an",
-                   *enc, *stamps(), str(f))
+        args = [*common(start, length), "-i", str(src), "-map", "0:v:0", "-an",
+                *(["-vf", vf] if vf else []), *enc, *stamps(), str(f)]
+        if vf and progress:
+            run_ffmpeg_progress(*args, on_time=lambda t: progress(
+                min((done + min(t, length)) / total, 1.0)))
+        else:
+            run_ffmpeg(*args)
         vsegs.append(f)
 
     def audio_copy(s, e):
@@ -329,6 +407,14 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log):
         removed += s - prev_end
         prev_end = e
         audio_copy(s, e)                        # audio is cut by its own timestamps
+
+        if crop_vf:                             # cropping re-encodes everything, so the
+            log(f"    cropping + re-encoding {s:.1f} -> {e:.1f} ({e - s:.0f}s) ...")
+            video_encode(s, e - s, crop_vf)     # cut is exact here too
+            done += e - s
+            if progress:
+                progress(min(done / total, 1.0))
+            continue
 
         if not exact:
             video_copy(s, e - s)
@@ -358,17 +444,23 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log):
     return vsegs, asegs
 
 
-def process(src, outdir, opts, log=print):
+def process(src, outdir, opts, log=print, progress=None):
     """Process one file. Returns ("done", output_path), ("planned", None) for a dry run,
-    or ("skipped", reason). Raises ProcessingError if something goes wrong."""
+    or ("skipped", reason). Raises ProcessingError if something goes wrong.
+    progress(fraction) is called while a cropped video is being re-encoded."""
     src, outdir = Path(src), Path(outdir)
     rx = re.compile(opts.pattern, re.I)
     is_ad = lambda title: bool(rx.search(title))
     chapters, duration = get_chapters(src)
     ads = [(s, e, t) for s, e, t in chapters if is_ad(t)]
-    if not ads and not opts.skip_start and not opts.skip_end:
+    if not ads and not opts.skip_start and not opts.skip_end and not opts.crop_active:
         log(f"{src.name}: no advertisement chapters, skipping")
         return "skipped", "no advertisement chapters"
+    vinfo = probe_video(src)
+    crop_vf, crop_size = (crop_filter(opts, vinfo, log) if opts.crop_active else (None, None))
+    if crop_vf and not opts.exact:
+        log("    note: cropping re-encodes the video, and its cuts are exact (keyframe cuts "
+            "are not used)")
 
     ranges = keep_ranges(chapters, is_ad, duration)
     content_end = chapters[-1][1] if chapters else duration   # chapters mark where content ends
@@ -393,6 +485,9 @@ def process(src, outdir, opts, log=print):
         + (f", start cut at keyframe {lo:.3f}s" if opts.skip_start else "")
         + (f", end cut at keyframe {hi:.3f}s" if opts.skip_end else "")
         + f"; removing {removed:.1f}s, keeping {len(ranges)} segment(s)")
+    if crop_vf:
+        log(f"    crop: {vinfo['width']}x{vinfo['height']} -> {crop_size[0]}x{crop_size[1]} "
+            f"({crop_vf}); the whole video is re-encoded, which takes a while")
     if opts.dry_run:
         for s, e in ranges:
             first_is_key, k = head_info(src, s)
@@ -402,13 +497,13 @@ def process(src, outdir, opts, log=print):
         return "planned", None
 
     outdir.mkdir(parents=True, exist_ok=True)
-    suffix = OUT_SUFFIXES[0] if ads else OUT_SUFFIXES[1]
+    suffix = OUT_SUFFIXES[0] if ads else OUT_SUFFIXES[2] if crop_vf else OUT_SUFFIXES[1]
     dst = unique_path(outdir / f"{src.stem}{suffix}.mp4")
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
             tmp = Path(tmpname)
-            vsegs, asegs = build_tracks(src, ranges, tmp, opts.exact, probe_video(src),
-                                        content_end, log)
+            vsegs, asegs = build_tracks(src, ranges, tmp, opts.exact, vinfo, content_end,
+                                        log, crop_vf, progress)
             subs = build_subtitles(src, ranges, tmp, log) if opts.subtitles else []
             if opts.subtitles and not subs:
                 log("    note: no text subtitle track found")
@@ -464,6 +559,13 @@ def gather_inputs(paths, recursive=False):
     return items
 
 
+def nonneg_int(text):
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -479,6 +581,10 @@ def main():
                     help="drop the first ~SEC seconds, cutting at the nearest keyframe")
     ap.add_argument("--skip-end", type=float, default=0, metavar="SEC",
                     help="drop the last ~SEC seconds, cutting at the nearest keyframe")
+    for side in ("left", "right", "top", "bottom"):
+        ap.add_argument(f"--crop-{side}", type=nonneg_int, default=0, metavar="PX",
+                        help=f"crop PX pixels from the {side} edge (re-encodes the whole video)"
+                        if side == "left" else f"crop PX pixels from the {side} edge")
     ap.add_argument("--keyframe-cuts", action="store_true",
                     help="never re-encode; cut ads on keyframes (a bit of ad may remain)")
     ap.add_argument("-p", "--pattern", default=DEFAULT_PATTERN,
@@ -494,10 +600,12 @@ def main():
 
     opts = Options(exact=not args.keyframe_cuts, skip_start=args.skip_start,
                    skip_end=args.skip_end, subtitles=args.subtitles,
-                   pattern=args.pattern, dry_run=args.dry_run)
+                   pattern=args.pattern, dry_run=args.dry_run,
+                   crop_left=args.crop_left, crop_right=args.crop_right,
+                   crop_top=args.crop_top, crop_bottom=args.crop_bottom)
     try:
         re.compile(opts.pattern)
-        check_dependencies(opts.exact)
+        check_dependencies(opts.exact or opts.crop_active)
     except re.error as e:
         sys.exit(f"error: bad --pattern regex: {e}")
     except DependencyError as e:

@@ -1,7 +1,7 @@
 # Video Cleanup
 
 Two small Python programs that remove advertisements from downloaded video files
-**without re-encoding the whole video**, so it is fast (a few seconds per file) and
+**without re-encoding the whole video** (unless you crop it), so it is fast (a few seconds per file) and
 there is no quality loss except for a fraction of a second next to each cut.
 
 | File | What it is |
@@ -69,7 +69,7 @@ Files are only changed if they contain an advertisement chapter (or you ask for
 ### Output names
 
 `<name> (no ads).mp4`, or `<name> (trimmed).mp4` when no ad was removed (only a
-start/end skip). An existing file is **never overwritten**: a number is added instead,
+start/end skip), or `<name> (cropped).mp4` when only a crop was done. An existing file is **never overwritten**: a number is added instead,
 for example `<name> (no ads) (1).mp4`.
 
 ### What is not carried over
@@ -97,6 +97,7 @@ skipped.
 | `--subtitles` | Carry text subtitles into the output, re-timed to match the cuts. |
 | `--skip-start SEC` | Drop the first ~`SEC` seconds (e.g. a banner), cutting at the **nearest keyframe**. |
 | `--skip-end SEC` | Drop the last ~`SEC` seconds, cutting at the nearest keyframe. |
+| `--crop-left PX`, `--crop-right PX`, `--crop-top PX`, `--crop-bottom PX` | Crop that many pixels from each edge. This **re-encodes the whole video** (libx264, CRF 18), so it takes minutes instead of seconds; the audio is still copied. Cuts are exact. See below. |
 | `--keyframe-cuts` | Never re-encode. Ad cuts then land on keyframes, so up to about a second of ad may remain at a cut. Fastest. |
 | `-p`, `--pattern REGEX` | Case-insensitive regex for ad chapter titles. Default matches `ad`, `ads`, `advert`, `advertisement`, `advertising` (the whole title). |
 | `-n`, `--dry-run` | Show what would be kept; write nothing. |
@@ -114,6 +115,19 @@ Examples:
 
 Exit status is 0 if every file succeeded, 1 otherwise. A failed file prints a readable
 error and leaves no partial output behind; the rest of the batch still runs.
+
+### Notes on cropping
+
+- Give the number of pixels to remove from each edge, for example
+  `--crop-left 80 --crop-right 80` turns a 640x360 video into 480x360.
+- Odd values are adjusted: left/top are rounded down to even numbers, and one more pixel is
+  taken from the right/bottom if needed, because H.264 (4:2:0) needs an even width and height.
+  The program says so when it does this.
+- Use `--dry-run` to see the resulting size first. To measure the pixels, save a frame
+  (`ffmpeg -ss 60 -i video.mp4 -frames:v 1 frame.png`) and look at it in an image viewer.
+- With a crop the whole video is re-encoded in one pass, so `--keyframe-cuts` has no
+  effect. A file with only a crop (no ads, no skips) is written as `<name> (cropped).mp4`.
+- Progress is shown as a percentage in the GUI while a cropped video is encoded.
 
 ### Notes on the skip options
 
@@ -146,7 +160,7 @@ python3 video_cleanup_gui.py
 ```
 
 1. Set the **options** you want in the top panel: keyframe cuts, skip start / skip end
-   (tick the box and enter seconds), include subtitles, include subfolders.
+   (tick the box and enter seconds), include subtitles, include subfolders, crop (pixels for the left, right, top and bottom edges; the whole video is then re-encoded and the list shows its progress).
 2. Click **Add files…** or **Add folder…**. The chosen items are added to the batch list
    **with a snapshot of those options**, so different items can have different options.
    Folders are expanded into individual files when added.
