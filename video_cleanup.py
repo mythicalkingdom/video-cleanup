@@ -8,7 +8,7 @@ With --keyframe-cuts nothing is ever re-encoded (cuts then land on keyframes, so
 little of the ad may remain). --skip-start/--skip-end always cut on a keyframe.
 
 Usage:
-    strip_ads.py INPUT [INPUT ...] [-o OUTDIR] [-r] [--subtitles]
+    video_cleanup.py INPUT [INPUT ...] [-o OUTDIR] [-r] [--subtitles]
                  [--skip-start SEC] [--skip-end SEC] [--keyframe-cuts]
                  [-p PATTERN] [--dry-run]
 
@@ -18,7 +18,7 @@ when no ad was removed) beside the input, or in OUTDIR (keeping the subfolder la
 with -r). An existing file is never overwritten: " (1)", " (2)" ... is appended.
 Requires ffmpeg and ffprobe on PATH.
 
-The functions here are also used by strip_ads_gui.py.
+The functions here are also used by video_cleanup_gui.py.
 """
 import argparse
 import json

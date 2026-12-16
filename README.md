@@ -1,4 +1,4 @@
-# Strip ads
+# Video Cleanup
 
 Two small Python programs that remove advertisements from downloaded video files
 **without re-encoding the whole video**, so it is fast (a few seconds per file) and
@@ -6,8 +6,8 @@ there is no quality loss except for a fraction of a second next to each cut.
 
 | File | What it is |
 |---|---|
-| `strip_ads.py` | Command-line tool (also the engine used by the GUI) |
-| `strip_ads_gui.py` | Tk window for building a batch of files/folders and running it in the background |
+| `video_cleanup.py` | Command-line tool (also the engine used by the GUI) |
+| `video_cleanup_gui.py` | Tk window for building a batch of files/folders and running it in the background |
 
 ## Requirements
 
@@ -52,7 +52,7 @@ you ask for them (see `--subtitles`).
 ## Command line
 
 ```
-./strip_ads.py INPUT [INPUT ...] [options]
+./video_cleanup.py INPUT [INPUT ...] [options]
 ```
 
 Run with no arguments to print the full help.
@@ -76,12 +76,12 @@ skipped.
 Examples:
 
 ```
-./strip_ads.py episode.mp4                         # result next to the original
-./strip_ads.py ~/Downloads/shows -r -o ~/Videos/clean
-./strip_ads.py episode.mp4 --skip-start 4 --skip-end 6 --subtitles
-./strip_ads.py -n episode.mp4                      # preview only
-./strip_ads.py episode.mp4 --keyframe-cuts         # no re-encoding at all
-./strip_ads.py episode.mp4 -p 'ad|sponsor'         # other chapter titles
+./video_cleanup.py episode.mp4                         # result next to the original
+./video_cleanup.py ~/Downloads/shows -r -o ~/Videos/clean
+./video_cleanup.py episode.mp4 --skip-start 4 --skip-end 6 --subtitles
+./video_cleanup.py -n episode.mp4                      # preview only
+./video_cleanup.py episode.mp4 --keyframe-cuts         # no re-encoding at all
+./video_cleanup.py episode.mp4 -p 'ad|sponsor'         # other chapter titles
 ```
 
 Exit status is 0 if every file succeeded, 1 otherwise. A failed file prints a readable
@@ -113,7 +113,7 @@ error and leaves no partial output behind; the rest of the batch still runs.
 ## GUI
 
 ```
-python3 strip_ads_gui.py
+python3 video_cleanup_gui.py
 ```
 
 1. Set the **options** you want in the top panel: keyframe cuts, skip start / skip end
@@ -127,12 +127,12 @@ python3 strip_ads_gui.py
    file** finishes the file in progress and cancels the rest.
 
 The window remembers the last input folder, the output folder and the start/end seconds
-in `~/.strip_ads_gui.json`. The option checkboxes always start unchecked.
+in `~/.video_cleanup_gui.json`. The option checkboxes always start unchecked.
 Files in the list that failed or were cancelled run again on the next Start.
 
 The look (white panels, dark-red buttons, thin auto-hiding scrollbars) follows the
-mk_ssh project. To give the window an icon, put a PNG named `strip_ads.png` next to
-`strip_ads_gui.py`; it is used automatically if present.
+mk_ssh project. To give the window an icon, put a PNG named `video_cleanup.png` next to
+`video_cleanup_gui.py`; it is used automatically if present.
 
 ## Limitations
 

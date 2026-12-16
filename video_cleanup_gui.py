@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small Tk front end for strip_ads.py: build a batch of video files / folders, then
+"""Small Tk front end for video_cleanup.py: build a batch of video files / folders, then
 remove their advertisement chapters in a background thread.
 
 The look (white panels, dark-red flat buttons, navy headings, thin auto-hiding
@@ -17,17 +17,18 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
-import strip_ads
+import video_cleanup
 
-SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"
+SETTINGS_FILE = Path.home() / ".video_cleanup_gui.json"
+LEGACY_SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"     # from before the rename
 DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5"}
 FILETYPES = [("Video files", "*.mp4 *.m4v *.mov *.mkv"), ("All files", "*.*")]
 PENDING = ("Queued", "Cancelled")           # statuses (or prefixes) that Start will run
 
 # --- palette (same colours as mk_ssh) -------------------------------------------
-PRIMARY = "#660000"        # dark red: primary buttons, progress
-PRIMARY_HOVER = "#8a1a1a"
-NAVY = "#132e59"           # headings
+PRIMARY = "#9b3d3d"        # soft brick red: primary buttons, progress
+PRIMARY_HOVER = "#b04f4f"
+NAVY = "#3d5a8a"           # headings
 BORDER = "#d0d0d0"
 TEXT = "#333333"
 MUTED = "#666666"
@@ -53,8 +54,9 @@ def pick_family(root, *candidates, fallback):
 
 
 def load_settings():
+    path = SETTINGS_FILE if SETTINGS_FILE.exists() else LEGACY_SETTINGS_FILE
     try:
-        data = json.loads(SETTINGS_FILE.read_text())
+        data = json.loads(path.read_text())
         return {**DEFAULTS, **{k: str(v) for k, v in data.items() if k in DEFAULTS}}
     except (OSError, ValueError):
         return dict(DEFAULTS)
@@ -169,11 +171,11 @@ class ThinScrollbar(tk.Canvas):
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("Strip ads")
+        root.title("Video Cleanup")
         root.geometry("920x860")
         root.minsize(780, 720)
         root.configure(bg="white")
-        icon = get_resource_path("strip_ads.png")       # optional: drop a PNG here
+        icon = get_resource_path("video_cleanup.png")       # optional: drop a PNG here
         if os.path.exists(icon):
             try:
                 self._icon = tk.PhotoImage(file=icon)
@@ -233,7 +235,7 @@ class App:
         st.map("Treeview", background=[("selected", SELECT)],
                foreground=[("selected", "white")])
         st.configure("Treeview.Heading", background=SURFACE, foreground=NAVY,
-                     font=(ui, 11, "bold"), relief="flat", padding=(8, 6), borderwidth=0)
+                     font=(ui, 11), relief="flat", padding=(8, 6), borderwidth=0)
         st.map("Treeview.Heading", background=[("active", "#e8eaf0")])
         st.configure("Red.Horizontal.TProgressbar", troughcolor="#eceef2",
                      background=PRIMARY, bordercolor="#eceef2", lightcolor=PRIMARY,
@@ -242,12 +244,12 @@ class App:
     def button(self, parent, text, command, primary=True):
         """Flat button: dark red (primary) or white with a border (secondary)."""
         if primary:
-            bg, fg, hover, off = PRIMARY, "white", PRIMARY_HOVER, "#d9b3b3"
+            bg, fg, hover, off = PRIMARY, "white", PRIMARY_HOVER, "#ecd0d0"
         else:
             bg, fg, hover, off = "white", PRIMARY, "#f7eaea", "#b8b8b8"
         b = tk.Button(parent, text=text, command=command, bg=bg, fg=fg,
                       activebackground=hover, activeforeground=fg, disabledforeground=off,
-                      font=(self.ui, 11, "bold"), relief=tk.FLAT, borderwidth=0,
+                      font=(self.ui, 11), relief=tk.FLAT, borderwidth=0,
                       padx=14, pady=6, cursor="hand2",
                       highlightthickness=0 if primary else 1, highlightbackground=BORDER,
                       highlightcolor=BORDER)
@@ -256,7 +258,7 @@ class App:
     def section(self, parent, title, expand=False):
         """Navy heading above a thin-bordered white box. Returns (outer, inner)."""
         outer = tk.Frame(parent, bg="white")
-        tk.Label(outer, text=title, font=(self.ui, 12, "bold"), fg=NAVY, bg="white",
+        tk.Label(outer, text=title, font=(self.ui, 12), fg=NAVY, bg="white",
                  anchor="w").pack(fill=tk.X, pady=(0, 4))
         box = tk.Frame(outer, bg="white", highlightthickness=1, highlightbackground=BORDER)
         box.pack(fill=tk.BOTH, expand=expand)
@@ -271,10 +273,12 @@ class App:
 
         head = tk.Frame(main, bg="white")
         head.pack(fill=tk.X, pady=(0, 8))
-        tk.Label(head, text="Strip ads", font=(ui, 18, "bold"), fg=PRIMARY, bg="white"
+        tk.Label(head, text="Video Cleanup", font=(ui, 18), fg=PRIMARY, bg="white"
                  ).pack(side=tk.LEFT)
         tk.Label(head, text="remove advertisement chapters without re-encoding",
                  font=(ui, 10), fg=MUTED, bg="white").pack(side=tk.LEFT, padx=(12, 0), pady=(8, 0))
+        self.btn_close = self.button(head, "Close", self.on_close)
+        self.btn_close.pack(side=tk.RIGHT)
 
         # -- options ----------------------------------------------------------
         outer, box = self.section(main, "Options for the items you add next")
@@ -330,7 +334,7 @@ class App:
         # -- output folder ----------------------------------------------------
         out = tk.Frame(main, bg="white")
         out.pack(fill=tk.X, pady=(8, 0))
-        tk.Label(out, text="Output folder", font=(ui, 11, "bold"), fg=NAVY,
+        tk.Label(out, text="Output folder", font=(ui, 11), fg=NAVY,
                  bg="white").pack(side=tk.LEFT, padx=(0, 10))
         ttk.Entry(out, textvariable=self.v_output, font=(ui, 11)).pack(
             side=tk.LEFT, fill=tk.X, expand=True)
@@ -371,7 +375,7 @@ class App:
         self.log.tag_configure("done", foreground=GREEN)
         self.log.tag_configure("failed", foreground=RED)
         self.log.tag_configure("warn", foreground=AMBER)
-        self.log.tag_configure("file", foreground=NAVY, font=(self.mono, 10, "bold"))
+        self.log.tag_configure("file", foreground=NAVY, font=(self.mono, 10))
         self.log.tag_configure("detail", foreground=MUTED)
 
         for var in (self.v_start_on, self.v_end_on):
@@ -393,14 +397,14 @@ class App:
 
     def check_tools(self):
         try:
-            strip_ads.check_dependencies(exact=False)
-        except strip_ads.DependencyError as e:
+            video_cleanup.check_dependencies(exact=False)
+        except video_cleanup.DependencyError as e:
             messagebox.showerror("FFmpeg not found", str(e))
             self.root.after(0, self.root.destroy)
             raise SystemExit(1)
         try:
-            strip_ads.check_dependencies(exact=True)
-        except strip_ads.DependencyError as e:
+            video_cleanup.check_dependencies(exact=True)
+        except video_cleanup.DependencyError as e:
             messagebox.showwarning("Exact cuts unavailable", str(e))
             self.v_keyframe.set(True)
             self.cb_keyframe.configure(state="disabled")
@@ -459,7 +463,7 @@ class App:
                                      f"Enter a number of seconds greater than 0 for skip {name}.")
                 return None
             secs.append(value)
-        return strip_ads.Options(exact=not self.v_keyframe.get(), skip_start=secs[0],
+        return video_cleanup.Options(exact=not self.v_keyframe.get(), skip_start=secs[0],
                                  skip_end=secs[1], subtitles=self.v_subs.get())
 
     @staticmethod
@@ -480,7 +484,7 @@ class App:
         if opts is None:
             return
         recursive = self.v_recursive.get()
-        found = strip_ads.gather_inputs(paths, recursive)
+        found = video_cleanup.gather_inputs(paths, recursive)
         if not found:
             messagebox.showinfo("Nothing to add", "No video files were found there.")
             return
@@ -609,7 +613,7 @@ class App:
             self.q.put(("status", iid, "Running…", None))
             outdir = outroot / item["rel"] if outroot else item["src"].parent
             try:
-                kind, detail = strip_ads.process(item["src"], outdir, item["opts"],
+                kind, detail = video_cleanup.process(item["src"], outdir, item["opts"],
                                                  log=lambda m: self.q.put(("log", m)))
                 if kind == "done":
                     self.q.put(("status", iid, f"Done → {detail.name}", "done"))
