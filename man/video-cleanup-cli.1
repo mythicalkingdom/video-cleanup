@@ -142,6 +142,20 @@ Lower is better and bigger; each step of about 6 roughly halves or doubles the f
 Without this option a whole H.264 video is encoded at 18 (near-lossless), a whole H.265
 video at 22 (which looks about the same), and the short stretches next to cuts at 14.
 .TP
+.B \-\-list\-titles
+DVD: list the titles on the disc (length, chapters, picture and audio) and stop.
+.TP
+.BI \-\-title " N"
+DVD: the title or titles to convert: a number, a comma-separated list, \fBall\fR (every title
+of two minutes or more) or \fBauto\fR, the longest (the default).
+.TP
+.BI \-\-audio\-track " N"
+DVD: keep only audio track \fIN\fR (default: all tracks).
+.TP
+.BI \-\-deinterlace " MODE"
+DVD: \fBauto\fR (the default) deinterlaces only the pictures the disc marks as interlaced,
+\fBalways\fR deinterlaces every picture, \fBoff\fR leaves them alone.
+.TP
 .B \-\-keyframe\-cuts
 Never re-encode: cut on keyframes, so a little of an advertisement may remain.
 Has no effect when the whole video is re-encoded.
@@ -156,6 +170,16 @@ Show what would be kept, and the size after a crop, without writing anything.
 .TP
 .BR \-h ", " \-\-help
 Show a short help text and exit.
+.SH DVDS
+An \fB.iso\fR image, a folder holding \fBVIDEO_TS\fR, or a drive can be given in place of a
+video file.
+Each chosen title is re-encoded to \fIdisc\fR \fB\- title \fINN\fR\fB.mp4\fR, keeping its chapters and
+audio; subtitles on a DVD are pictures and are not carried over.
+The crop, scale, codec, preset and quality options apply.
+Discs of still pictures with sound are recognised and encoded at a constant frame rate,
+and timestamp jumps over ten seconds are kept rather than removed.
+Reading needs ffmpeg 7.1 or newer with libdvdnav and libdvdread.
+Copy-protected discs also need libdvdcss, which is not included.
 .SH EXIT STATUS
 .TP
 .B 0

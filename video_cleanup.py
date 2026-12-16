@@ -12,6 +12,8 @@ Usage:
                  [--keep-ads] [--skip-start SEC] [--skip-end SEC] [--keyframe-cuts]
                  [--crop-left PX] [--crop-right PX] [--crop-top PX] [--crop-bottom PX]
                  [--auto-crop] [--max-height PX] [--codec h264|h265] [--preset NAME]
+                 [--list-titles] [--title N|N,N|all] [--audio-track N]
+                 [--deinterlace auto|off|always]
                  [--reencode] [--quality CRF] [-p PATTERN] [--dry-run]
 
 INPUT is a video file, or a folder (video files directly inside it; with -r also all
@@ -26,6 +28,12 @@ Cropping (--crop-left/right/top/bottom, in pixels) and --reencode re-encode the 
 seconds; the audio is still copied. --auto-crop, --max-height and --codec h265 do the same.
 Chapters (without the ads) and the file's tags are kept in the output.
 
+A DVD (an .iso file, a folder holding VIDEO_TS, or a drive) is converted to MP4 with a full
+re-encode: --list-titles shows what is on it, --title picks titles (default: the longest),
+and the crop, scale, codec, quality and preset options apply. Output is
+"<disc> - title NN.mp4". Needs ffmpeg 7.1+ with libdvdnav; copy-protected discs also
+need libdvdcss.
+
 The functions here are also used by video_cleanup_gui.py.
 """
 import argparse
@@ -34,13 +42,14 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-__version__ = "1.1.0"      # the one place the version is set; releases are tagged v<this>
+__version__ = "1.2.0"      # the one place the version is set; releases are tagged v<this>
 DEFAULT_PATTERN = r"^\s*ad(vert(isement|ising)?)?s?\s*$"
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv"}
 PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow",
@@ -80,6 +89,8 @@ class Options:
     codec: str = "h264"           # "h265" re-encodes the whole video as HEVC
     max_height: int = 0           # scale the whole video down to at most this height (0 = off)
     auto_crop: bool = False       # find the unchanging borders and crop them (re-encodes everything)
+    deinterlace: str = "auto"     # DVD only: "auto" (frames flagged interlaced), "always", "off"
+    dvd_audio: int = 0            # DVD only: 0 = all audio tracks, k = only track k (1-based)
 
     @property
     def crop_active(self):
@@ -149,12 +160,13 @@ _NO_WINDOW = ({"creationflags": subprocess.CREATE_NO_WINDOW}
               if sys.platform == "win32" else {})
 
 
-def _run(cmd, cwd=None, want_stderr=False):
+def _run(cmd, cwd=None, want_stderr=False, timeout=None):
     exe = find_tool(cmd[0]) or cmd[0]
     # utf-8 explicitly: the Windows default code page can't decode ffprobe's output;
     # stdin=DEVNULL: a windowed (no console) app has no valid stdin to hand down
     r = subprocess.run([exe, *cmd[1:]], capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", stdin=subprocess.DEVNULL, cwd=cwd, **_NO_WINDOW)
+                       errors="replace", stdin=subprocess.DEVNULL, cwd=cwd, timeout=timeout,
+                       **_NO_WINDOW)
     if r.returncode:
         tail = r.stderr.strip()[-600:] or f"exit code {r.returncode}"
         raise ProcessingError(f"{cmd[0]} failed: {tail}")
@@ -225,6 +237,24 @@ def default_crf(whole, codec):
     return 22 if codec == "h265" else 18
 
 
+def encoder_args(vinfo, whole, quality, codec, preset, keep_profile=False):
+    """(ffmpeg encoder options, crf, preset). keep_profile copies the source's H.264 profile
+    and level, so re-encoded stretches join copied ones."""
+    crf = quality if quality is not None else default_crf(whole, codec)
+    speed = preset or ("medium" if whole else "slow")
+    hevc = codec == "h265"
+    enc = ["-c:v", "libx265" if hevc else "libx264", "-preset", speed, "-crf", str(crf),
+           "-pix_fmt", vinfo.get("pix_fmt", "yuv420p")]
+    if hevc:
+        enc += ["-x265-params", "log-level=error"]
+    elif keep_profile:
+        if vinfo.get("profile", "").lower() in ("baseline", "main", "high"):
+            enc += ["-profile:v", vinfo["profile"].lower()]
+        if str(vinfo.get("level", "")).isdigit() and int(vinfo["level"]) > 0:
+            enc += ["-level:v", str(int(vinfo["level"]) / 10)]
+    return enc, crf, speed
+
+
 def scale_filter(max_height):
     """Scale down (never up) to at most max_height, keeping the aspect ratio."""
     return f"scale=-2:'min(ih,{int(max_height)})':flags=lanczos"
@@ -276,7 +306,7 @@ def extract_frame(src, t, dst, max_width=None):
 _CROP_RX = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
 
 
-def detect_crop(src, vinfo, ranges, samples=20, log=None):
+def detect_crop(src, vinfo, ranges, samples=20, log=None, in_args=()):
     """Find the borders of the picture that never change (black bars, but also static
     margins such as the page around a screen capture). Three frames, half a second apart,
     are taken at each of `samples` points spread evenly over the kept ranges, and every
@@ -301,7 +331,7 @@ def detect_crop(src, vinfo, ranges, samples=20, log=None):
             else:
                 continue
             try:
-                run_ffmpeg("-ss", f"{t:.3f}", "-i", str(src), "-frames:v", "3", "-an",
+                run_ffmpeg("-ss", f"{t:.3f}", *in_args, "-i", str(src), "-frames:v", "3", "-an",
                            "-vf", "fps=2,format=gray", "-start_number", str(n),
                            "f%04d.png", cwd=tmp)
             except ProcessingError:
@@ -577,18 +607,9 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
 
     # short stretches next to cuts: slow preset, very high quality (they are tiny);
     # a whole video: medium preset, CRF 18 (visually near-lossless, much faster)
-    crf = quality if quality is not None else default_crf(whole, codec)
-    speed = preset or ("medium" if whole else "slow")
+    enc, crf, speed = encoder_args(vinfo, whole, quality, codec, preset, keep_profile=True)
+    enc += ["-fps_mode", "passthrough"]
     hevc = codec == "h265"
-    enc = ["-c:v", "libx265" if hevc else "libx264", "-preset", speed, "-crf", str(crf),
-           "-pix_fmt", vinfo.get("pix_fmt", "yuv420p"), "-fps_mode", "passthrough"]
-    if hevc:
-        enc += ["-x265-params", "log-level=error"]
-    else:                                   # keep the source's profile so the joins match
-        if vinfo.get("profile", "").lower() in ("baseline", "main", "high"):
-            enc += ["-profile:v", vinfo["profile"].lower()]
-        if str(vinfo.get("level", "")).isdigit() and int(vinfo["level"]) > 0:
-            enc += ["-level:v", str(int(vinfo["level"]) / 10)]
 
     total = sum(e - s for s, e in ranges) or 1.0
     done = 0.0                                   # seconds of kept video encoded so far
@@ -804,6 +825,229 @@ def process(src, outdir, opts, log=print, progress=None):
     return "done", dst
 
 
+# ---------------------------------------------------------------- DVD
+
+# Slides on a DVD can be tens of seconds apart; ffmpeg would treat any timestamp jump over
+# 10 s on a disc as a glitch and delete the gap, squeezing a slideshow into seconds.
+DVD_THRESHOLD = ["-dts_delta_threshold", "100000"]
+MIN_TITLE_SECONDS = 120           # --title all skips anything shorter (menus, trailers)
+
+
+def is_dvd_source(path):
+    """True for a disc image (.iso), a folder holding VIDEO_TS, or a drive."""
+    p = Path(path)
+    try:
+        if p.is_dir():
+            return (p / "VIDEO_TS").is_dir() or p.name.upper() == "VIDEO_TS"
+        return p.suffix.lower() == ".iso" or stat.S_ISBLK(p.stat().st_mode)
+    except OSError:
+        return False
+
+
+def dvd_root(path):
+    """What ffmpeg should open: the folder that contains VIDEO_TS, or the image."""
+    p = Path(path)
+    return p.parent if p.is_dir() and p.name.upper() == "VIDEO_TS" else p
+
+
+def dvd_name(path):
+    p = dvd_root(path)
+    return p.name if p.is_dir() and p.name else p.stem or str(p)
+
+
+def dvd_in_args(source, title):
+    return [*DVD_THRESHOLD, "-f", "dvdvideo", "-title", str(title)]
+
+
+def check_dvd_support():
+    try:
+        demuxers = _run(["ffmpeg", "-hide_banner", "-demuxers"])
+    except ProcessingError:
+        demuxers = ""
+    if "dvdvideo" not in demuxers:
+        raise DependencyError(
+            "Your ffmpeg can't read DVDs (it has no 'dvdvideo' reader).\n"
+            "Install ffmpeg 7.1 or newer built with libdvdnav and libdvdread.\n"
+            "Copy-protected discs also need libdvdcss, which is not included.")
+
+
+def _fraction(text, default=0.0):
+    try:
+        a, _, b = str(text).partition("/")
+        return float(a) / float(b or 1)
+    except (ValueError, ZeroDivisionError):
+        return default
+
+
+def dvd_title_info(source, title):
+    """What the disc says about one title: duration, chapters, picture, audio, subtitles.
+    Raises ProcessingError (with "not found" in the text if the title doesn't exist)."""
+    data = json.loads(_run(
+        ["ffprobe", "-v", "error", "-f", "dvdvideo", "-title", str(title), "-show_entries",
+         "format=duration:chapter=start_time,end_time:stream=index,codec_type,codec_name,"
+         "width,height,r_frame_rate,sample_aspect_ratio,pix_fmt,channels:stream_tags=language",
+         "-of", "json", str(dvd_root(source))], timeout=90))
+    streams = data.get("streams", [])
+    video = next((x for x in streams if x.get("codec_type") == "video"), None)
+    if not video:
+        raise ProcessingError(f"title {title} has no video")
+    lang = lambda x: x.get("tags", {}).get("language", "und")
+    return {
+        "title": title,
+        "duration": float(data["format"]["duration"]),
+        "chapters": [(float(c["start_time"]), float(c["end_time"]))
+                     for c in data.get("chapters", [])],
+        "video": {"codec_name": video.get("codec_name", ""), "width": int(video["width"]),
+                  "height": int(video["height"]), "pix_fmt": video.get("pix_fmt", "yuv420p"),
+                  "fps": _fraction(video.get("r_frame_rate"), 29.97),
+                  "fps_text": video.get("r_frame_rate", "30000/1001"),
+                  "sar": video.get("sample_aspect_ratio", "")},
+        "audio": [(x.get("codec_name", ""), int(x.get("channels") or 2), lang(x))
+                  for x in streams if x.get("codec_type") == "audio"],
+        "subtitles": [lang(x) for x in streams if x.get("codec_type") == "subtitle"],
+    }
+
+
+def dvd_scan(source, progress=None, stop=None):
+    """Every title on the disc: a list of dvd_title_info dicts, with {"title": n, "error":
+    text} for titles that can't be read (for example on a truncated image)."""
+    check_dvd_support()
+    titles = []
+    for n in range(1, 100):
+        if stop and stop():
+            break
+        if progress:
+            progress(n)
+        try:
+            titles.append(dvd_title_info(source, n))
+        except ProcessingError as e:
+            if "not found" in str(e):
+                break
+            if n == 1 and not titles:
+                raise ProcessingError(
+                    f"can't read this DVD: {e}\nA copy-protected disc needs libdvdcss.")
+            titles.append({"title": n, "error": str(e).splitlines()[-1]})
+        except subprocess.TimeoutExpired:
+            titles.append({"title": n, "error": "timed out"})
+    return titles
+
+
+def pick_titles(titles, spec):
+    """Title numbers for a --title value: "auto" (the longest), "all" (every readable title
+    of MIN_TITLE_SECONDS or more) or numbers like "1,3,5"."""
+    good = [t for t in titles if "error" not in t]
+    if spec in ("", "auto"):
+        return [max(good, key=lambda t: t["duration"])["title"]] if good else []
+    if spec == "all":
+        return [t["title"] for t in good if t["duration"] >= MIN_TITLE_SECONDS]
+    wanted = [int(x) for x in spec.split(",") if x.strip()]
+    have = {t["title"] for t in good}
+    missing = [n for n in wanted if n not in have]
+    if missing:
+        raise ProcessingError("no readable title " + ", ".join(map(str, missing)))
+    return wanted
+
+
+def format_duration(seconds):
+    seconds = int(round(seconds))
+    return f"{seconds // 3600}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
+
+
+def process_dvd(source, title, outdir, opts, log=print, progress=None):
+    """Convert one DVD title to an MP4 (always a full re-encode). Returns ("done", path) or
+    ("planned", None); raises ProcessingError. Slideshow-style discs (a still every few
+    seconds, such as audio books) are handled: the gaps between stills are kept."""
+    source, outdir = dvd_root(source), Path(outdir)
+    check_dvd_support()
+    info = dvd_title_info(source, title)
+    v, dur = info["video"], info["duration"]
+    name = dvd_name(source)
+    log(f"{name}, title {title}: {format_duration(dur)}, {v['width']}x{v['height']}, "
+        f"{len(info['audio'])} audio track(s), {len(info['chapters'])} chapter(s)")
+    if opts.skip_start or opts.skip_end or opts.subtitles:
+        log("    note: DVD titles are converted whole; skip start/end and subtitles are "
+            "not used (DVD subtitles are pictures)")
+    vinfo = {"width": v["width"], "height": v["height"], "pix_fmt": v["pix_fmt"],
+             "codec_name": v["codec_name"]}
+    in_args = dvd_in_args(source, title)
+
+    # a still every few seconds (an audio book, say) rather than moving pictures?
+    stills = False
+    try:
+        window = min(120.0, dur)
+        text = _run(["ffmpeg", "-hide_banner", "-v", "info", *in_args, "-t", f"{window:.0f}",
+                     "-i", str(source), "-map", "0:v:0", "-vf", "mpdecimate,showinfo",
+                     "-f", "null", "-"], want_stderr=True, timeout=180)
+        stills = text.count("pts_time:") / max(window, 1.0) < 0.5
+    except (ProcessingError, subprocess.TimeoutExpired):
+        pass
+    if stills:
+        log("    slideshow-style disc (a still picture every few seconds): encoding "
+            "at a constant frame rate, tuned for stills")
+
+    if opts.auto_crop:
+        found = detect_crop(source, vinfo, [(0.0, dur)], in_args=in_args,
+                            log=lambda m: log("    automatic crop: " + m))
+        opts = replace(opts, auto_crop=False, crop_left=found[0], crop_right=found[1],
+                       crop_top=found[2], crop_bottom=found[3])
+        log("    automatic crop: " + (f"left {found[0]}, right {found[1]}, top {found[2]}, "
+                                      f"bottom {found[3]}" if any(found)
+                                      else "no unchanging borders found"))
+    filters, size = [], (v["width"], v["height"])
+    if opts.deinterlace == "auto":
+        filters.append("yadif=0:-1:1")              # only frames flagged as interlaced
+    elif opts.deinterlace == "always":
+        filters.append("yadif=0:-1:0")
+    if opts.crop_active:
+        crop_vf, size = crop_filter(opts, vinfo, log)
+        filters.append(crop_vf)
+    if opts.max_height > 0 and size[1] > opts.max_height:
+        filters.append(scale_filter(opts.max_height))
+        size = (round(size[0] * opts.max_height / size[1] / 2) * 2, opts.max_height)
+
+    audio = info["audio"]
+    if opts.dvd_audio:
+        if not 1 <= opts.dvd_audio <= len(audio):
+            raise ProcessingError(f"title {title} has no audio track {opts.dvd_audio}")
+        audio = [audio[opts.dvd_audio - 1]]
+    a_args, _ = audio_args([(c, ch) for c, ch, _lang in audio], log)
+    amap = (["-map", "0:a"] if not opts.dvd_audio else
+            ["-map", f"0:a:{opts.dvd_audio - 1}"]) if audio else []
+
+    enc, crf, speed = encoder_args(vinfo, True, opts.quality, opts.codec, opts.preset)
+    hevc = opts.codec == "h265"
+    if stills and not hevc:
+        enc += ["-tune", "stillimage"]
+    if hevc:
+        enc += ["-tag:v", "hvc1"]
+    log(f"    picture: {v['width']}x{v['height']} -> {size[0]}x{size[1]}"
+        + (f"  ({','.join(filters)})" if filters else "")
+        + f", {'H.265' if hevc else 'H.264'} CRF {crf}, preset {speed}, {v['fps_text']} fps")
+    if opts.dry_run:
+        return "planned", None
+
+    outdir.mkdir(parents=True, exist_ok=True)
+    dst = unique_path(outdir / f"{name} - title {title:02d}.mp4")
+    try:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
+            meta = Path(tmpname) / "meta.txt"
+            write_ffmetadata(meta, {"title": f"{name} - title {title}"},
+                             [(a, b, f"Chapter {i}")
+                              for i, (a, b) in enumerate(info["chapters"], 1)])
+            args = [*in_args, "-i", str(source), "-f", "ffmetadata", "-i", str(meta),
+                    "-map", "0:v:0", *amap, "-map_metadata", "1", "-map_chapters", "1",
+                    *(["-vf", ",".join(filters)] if filters else []), *enc,
+                    "-fps_mode", "cfr", "-r", v["fps_text"],
+                    "-c:a", "copy", *a_args, "-movflags", "+faststart", str(dst)]
+            run_ffmpeg_progress(*args, on_time=(lambda t: progress(min(t / dur, 1.0)))
+                                if progress else None)
+    except BaseException:
+        dst.unlink(missing_ok=True)
+        raise
+    log(f"    -> {dst}")
+    return "done", dst
+
+
 # ---------------------------------------------------------------- CLI
 
 def gather_inputs(paths, recursive=False):
@@ -840,12 +1084,27 @@ def nonneg_int(text):
     return value
 
 
+def print_titles(disc, titles):
+    print(f"{dvd_name(disc)}: {len(titles)} title(s)")
+    print(f"{'Title':>5}  {'Length':>8}  {'Chapters':>8}  {'Picture':<9}  Audio")
+    for t in titles:
+        if "error" in t:
+            print(f"{t['title']:>5}  (can't be read: {t['error']})")
+            continue
+        v = t["video"]
+        audio = ", ".join(f"{c} {ch}ch {lang}" for c, ch, lang in t["audio"]) or "-"
+        subs = f"; subtitles: {', '.join(t['subtitles'])}" if t["subtitles"] else ""
+        print(f"{t['title']:>5}  {format_duration(t['duration']):>8}  {len(t['chapters']):>8}  "
+              f"{v['width']}x{v['height']:<4}  {audio}{subs}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"video-cleanup {__version__}")
     ap.add_argument("inputs", nargs="+", type=Path, metavar="INPUT",
-                    help="video file, or folder containing video files")
+                    help="video file, folder containing video files, or a DVD (an .iso, a "
+                         "folder with VIDEO_TS, or a drive)")
     ap.add_argument("-o", "--output-dir", "--outdir", dest="outdir", type=Path,
                     help="folder for the output files (created if needed; default: beside each input)")
     ap.add_argument("-r", "--recursive", action="store_true",
@@ -881,6 +1140,16 @@ def main():
                     help="encoder speed: " + ", ".join(PRESETS) + ". Slower gives a "
                          "smaller file at the same quality (default: medium for a whole "
                          "video, slow next to cuts)")
+    ap.add_argument("--list-titles", action="store_true",
+                    help="DVD: list the titles on the disc and stop")
+    ap.add_argument("--title", default="auto", metavar="N",
+                    help="DVD: which title(s) to convert: a number, a list like 1,3,5, 'all' "
+                         "(every title of 2 minutes or more) or 'auto' (the longest; default)")
+    ap.add_argument("--audio-track", type=nonneg_int, default=0, metavar="N",
+                    help="DVD: convert only audio track N (default: all tracks)")
+    ap.add_argument("--deinterlace", choices=("auto", "off", "always"), default="auto",
+                    help="DVD: 'auto' deinterlaces frames flagged as interlaced (default), "
+                         "'always' deinterlaces every frame, 'off' leaves the picture alone")
     ap.add_argument("--keep-ads", action="store_true",
                     help="do not remove the advertisement chapters (for use with the other "
                          "options, such as --crop-left or --skip-start)")
@@ -904,19 +1173,51 @@ def main():
                    crop_top=args.crop_top, crop_bottom=args.crop_bottom,
                    reencode=args.reencode, quality=args.quality,
                    preset=args.preset, codec=args.codec, max_height=args.max_height,
-                   auto_crop=args.auto_crop)
+                   auto_crop=args.auto_crop, deinterlace=args.deinterlace,
+                   dvd_audio=args.audio_track)
+    discs = [p for p in args.inputs if is_dvd_source(p)]
+    files = [p for p in args.inputs if p not in discs]
     try:
         re.compile(opts.pattern)
-        check_dependencies(opts.exact or opts.transforms, hevc=opts.codec == "h265")
+        check_dependencies(opts.exact or opts.transforms or bool(discs),
+                           hevc=opts.codec == "h265")
+        if discs:
+            check_dvd_support()
     except re.error as e:
         sys.exit(f"error: bad --pattern regex: {e}")
     except DependencyError as e:
         sys.exit(f"error: {e}")
 
-    items = gather_inputs(args.inputs, args.recursive)
-    if not items:
-        sys.exit("error: no input files")
     ok = True
+    for disc in discs:
+        try:
+            titles = dvd_scan(disc)
+            if args.list_titles:
+                print_titles(disc, titles)
+                continue
+            numbers = pick_titles(titles, args.title)
+            if not numbers:
+                raise ProcessingError("no title to convert (try --list-titles)")
+            if args.title == "auto" and len(titles) > 1:
+                print(f"{dvd_name(disc)}: using the longest title ({numbers[0]}); "
+                      "--list-titles shows them all, --title picks others")
+        except ProcessingError as e:
+            print(f"{disc}: failed: {e}", file=sys.stderr)
+            ok = False
+            continue
+        for number in numbers:
+            outdir = args.outdir or dvd_root(disc).parent
+            try:
+                process_dvd(disc, number, outdir, opts)
+            except ProcessingError as e:
+                print(f"{dvd_name(disc)} title {number}: failed: {e}", file=sys.stderr)
+                ok = False
+    if args.list_titles and not files:
+        sys.exit(0 if ok else 1)
+
+    items = gather_inputs(files, args.recursive) if files else []
+    if not items and not discs:
+        sys.exit("error: no input files")
     for src, rel in items:
         outdir = args.outdir / rel if args.outdir else src.parent
         try:

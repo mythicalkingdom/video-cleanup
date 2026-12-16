@@ -7,9 +7,16 @@ video-cleanup \- window for removing advertisement chapters from MP4 files
 .B video-cleanup
 opens a window around
 .BR video-cleanup-cli (1).
-Add files or whole folders to a batch list, choose the options, and press
+Add files, whole folders or DVD titles to a batch list, choose the options, and press
 .BR Start .
 The batch runs in the background and the list shows the status of each item.
+.SS Adding a DVD
+\fBAdd DVD\|.\|.\|.\fR asks for a disc image (\fB.iso\fR) or a folder holding \fBVIDEO_TS\fR,
+reads the disc, and lists its titles.
+Choose one or more, the audio track and the deinterlacing, and press \fBAdd to batch\fR;
+each title becomes one item, re-encoded to an MP4 using the crop, size, codec, preset and
+quality options.
+The crop preview is not available for DVD titles; auto-detect is.
 .SS Options panel
 The options are applied to the items added after they are set, so different items in one
 batch can have different options.

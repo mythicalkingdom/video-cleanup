@@ -443,7 +443,9 @@ class App:
         self.btn_files = self.button(bar, "Add files…", self.add_files)
         self.btn_files.pack(side=tk.LEFT, padx=(0, 10))
         self.btn_folder = self.button(bar, "Add folder…", self.add_folder)
-        self.btn_folder.pack(side=tk.LEFT)
+        self.btn_folder.pack(side=tk.LEFT, padx=(0, 10))
+        self.btn_dvd = self.button(bar, "Add DVD…", self.add_dvd)
+        self.btn_dvd.pack(side=tk.LEFT)
         self.btn_clear = self.button(bar, "Clear list", self.clear_all, primary=False)
         self.btn_clear.pack(side=tk.RIGHT)
         self.btn_remove = self.button(bar, "Remove selected", self.remove_selected, primary=False)
@@ -454,7 +456,7 @@ class App:
         wrap.pack(fill=tk.BOTH, expand=True)
         self.tree = ttk.Treeview(wrap, columns=("file", "options", "status"),
                                  show="headings", selectmode="extended", height=6)
-        for col, text, width in (("file", "File", 270), ("options", "Options", 270),
+        for col, text, width in (("file", "File", 270), ("options", "Options", 300),
                                  ("status", "Status", 260)):
             self.tree.heading(col, text=text, anchor="w")
             self.tree.column(col, width=width, anchor="w", stretch=col != "options")
@@ -465,7 +467,7 @@ class App:
         self.tree_sb = ThinScrollbar(wrap, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=self.tree_sb.set)
         self.empty_label = tk.Label(wrap, bg="white", fg=MUTED, font=(ui, 11),
-                                    text="No files yet.\nUse “Add files…” or “Add folder…”.")
+                                    text="No files yet.\nUse “Add files…”, “Add folder…” or “Add DVD…”.")
         self.empty_label.place(relx=0.5, rely=0.55, anchor="center")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         tk.Label(main, textvariable=self.v_path, font=(self.mono, 9), fg=MUTED, bg="white",
@@ -721,6 +723,7 @@ class App:
             if status.startswith(("Done", "Skipped")):
                 continue
             entries.append({"src": str(item["src"]), "rel": str(item["rel"]),
+                            "title": item.get("title"), "name": self.tree.set(iid, "file"),
                             "opts": asdict(item["opts"]),
                             "desc": self.tree.set(iid, "options"),
                             "status": status if status.startswith("Failed") else "Queued"})
@@ -747,15 +750,17 @@ class App:
         for e in entries:
             try:
                 src = Path(e["src"])
-                if not src.is_file():
+                title = e.get("title")
+                if not (video_cleanup.is_dvd_source(src) if title else src.is_file()):
                     missing += 1
                     continue
                 opts = video_cleanup.Options(**{k: v for k, v in e["opts"].items() if k in known})
                 failed = str(e.get("status", "")).startswith("Failed")
                 iid = self.tree.insert("", "end", values=(
-                    src.name, str(e.get("desc", "")), e["status"] if failed else "Queued"),
-                    tags=("failed",) if failed else ())
-                self.items[iid] = {"src": src, "rel": Path(e.get("rel", ".")), "opts": opts}
+                    str(e.get("name") or src.name), str(e.get("desc", "")),
+                    e["status"] if failed else "Queued"), tags=("failed",) if failed else ())
+                self.items[iid] = {"src": src, "rel": Path(e.get("rel", ".")), "opts": opts,
+                                   "title": title}
                 restored += 1
             except (KeyError, TypeError, ValueError):
                 missing += 1
@@ -790,10 +795,99 @@ class App:
         self.update_summary()
         self.save_batch()
 
+    # ------------------------------------------------------------ DVD
+
+    def add_dvd(self):
+        menu = tk.Menu(self.root, tearoff=0, bg="white", fg=TEXT, activebackground=SELECT,
+                       activeforeground="white", relief=tk.FLAT, font=(self.ui, 10))
+        menu.add_command(label="Disc image (.iso)…", command=lambda: self.scan_dvd(
+            filedialog.askopenfilename(title="Choose a DVD image", initialdir=self.initial_dir(),
+                                       filetypes=[("DVD images", "*.iso"), ("All files", "*.*")])))
+        menu.add_command(label="Folder containing VIDEO_TS…", command=lambda: self.scan_dvd(
+            filedialog.askdirectory(title="Choose the DVD folder (the one holding VIDEO_TS)",
+                                    mustexist=True, initialdir=self.initial_dir())))
+        menu.tk_popup(self.btn_dvd.winfo_rootx(),
+                      self.btn_dvd.winfo_rooty() + self.btn_dvd.winfo_height())
+
+    def scan_dvd(self, name):
+        if not name:
+            return
+        src = Path(name)
+        if not video_cleanup.is_dvd_source(src):
+            messagebox.showerror("Not a DVD", "That is not a DVD image or a folder holding "
+                                 "VIDEO_TS.", parent=self.root)
+            return
+        self.settings["input_dir"] = str(src.parent)
+        self.save_settings()
+        self.btn_dvd.configure(state="disabled")
+        self.set_summary("Reading the disc…")
+
+        def scan():
+            try:
+                self.q.put(("dvdscan", src, video_cleanup.dvd_scan(src)))
+            except Exception as e:                      # shown by the UI thread
+                self.q.put(("dvdscan", src, e))
+        threading.Thread(target=scan, daemon=True).start()
+
+    def dvd_scanned(self, src, result):
+        self.btn_dvd.configure(state="disabled" if self.running else "normal")
+        self.update_summary()
+        if isinstance(result, Exception):
+            messagebox.showerror("Can't read the DVD", str(result), parent=self.root)
+        elif not any("error" not in t for t in result):
+            messagebox.showerror("Can't read the DVD", "No title on the disc could be read.",
+                                 parent=self.root)
+        else:
+            DvdPicker(self, src, result)
+
+    def add_dvd_titles(self, src, titles, audio_track, deinterlace):
+        opts = self.current_options()
+        if opts is None:
+            return False
+        opts = replace(opts, dvd_audio=audio_track, deinterlace=deinterlace)
+        queued = {(it["src"], it.get("title")) for iid, it in self.items.items()
+                  if self.tree.set(iid, "status") in PENDING}
+        name = video_cleanup.dvd_name(src)
+        added = 0
+        for t in titles:
+            if (src, t["title"]) in queued:
+                continue
+            iid = self.tree.insert("", "end", values=(
+                f"{name} – title {t['title']} ({video_cleanup.format_duration(t['duration'])})",
+                self.describe_dvd(opts), "Queued"))
+            self.items[iid] = {"src": src, "rel": Path("."), "opts": replace(opts),
+                               "title": t["title"]}
+            added += 1
+        self.log_line(f"Added {added} DVD title(s)" + (f" ({len(titles) - added} already "
+                                                       "queued)" if added < len(titles) else ""))
+        self.update_summary()
+        self.save_batch()
+        return True
+
+    @staticmethod
+    def describe_dvd(opts):
+        parts = ["DVD", "H.265" if opts.codec == "h265" else "H.264"]
+        if opts.preset:
+            parts.append(f"preset {opts.preset}")
+        if opts.quality is not None:
+            parts.append(f"CRF {opts.quality}")
+        if opts.max_height:
+            parts.append(f"max height {opts.max_height}")
+        if opts.auto_crop:
+            parts.append("auto crop")
+        elif opts.crop_active:
+            parts.append(f"crop L{opts.crop_left} R{opts.crop_right} "
+                         f"T{opts.crop_top} B{opts.crop_bottom}")
+        if opts.deinterlace != "auto":
+            parts.append(f"deint. {opts.deinterlace}")
+        parts.append(f"audio {opts.dvd_audio}" if opts.dvd_audio else "all audio")
+        return ", ".join(parts)
+
     def open_preview(self):
         """Crop preview: a frame of a video with the crop outlined; fills in the crop fields."""
-        sel = [i for i in self.tree.selection() if i in self.items]
-        item = self.items[sel[0]] if sel else next(iter(self.items.values()), None)
+        files = {i: it for i, it in self.items.items() if not it.get("title")}
+        sel = [i for i in self.tree.selection() if i in files]
+        item = files[sel[0]] if sel else next(iter(files.values()), None)
         if item:
             src = item["src"]
         else:
@@ -875,7 +969,7 @@ class App:
     def set_running(self, running):
         self.running = running
         idle = "disabled" if running else "normal"
-        for b in (self.btn_files, self.btn_folder, self.btn_remove, self.btn_clear,
+        for b in (self.btn_files, self.btn_folder, self.btn_dvd, self.btn_remove, self.btn_clear,
                   self.btn_start, self.btn_browse, self.btn_beside):
             b.configure(state=idle)
         self.btn_stop.configure(state="normal" if running else "disabled")
@@ -928,10 +1022,18 @@ class App:
                     self.q.put(("status", iid, f"Running… {pct}%", None))
 
             try:
-                kind, detail = video_cleanup.process(item["src"], outdir, item["opts"],
-                                                     log=lambda m: self.q.put(("log", m)),
-                                                     progress=report)
-                if kind == "done":
+                log = lambda m: self.q.put(("log", m))
+                if item.get("title"):
+                    outdir = outroot or video_cleanup.dvd_root(item["src"]).parent
+                    kind, detail = video_cleanup.process_dvd(
+                        item["src"], item["title"], outdir, item["opts"], log=log,
+                        progress=report)
+                else:
+                    kind, detail = video_cleanup.process(item["src"], outdir, item["opts"],
+                                                         log=log, progress=report)
+                if kind == "planned":
+                    self.q.put(("status", iid, "Skipped: dry run", "skipped"))
+                elif kind == "done":
                     self.q.put(("status", iid, f"Done → {detail.name}", "done"))
                 else:
                     self.q.put(("status", iid, f"Skipped: {detail}", "skipped"))
@@ -957,6 +1059,8 @@ class App:
                         done = sum(self.counts.values())
                         self.progress.configure(value=done)
                         self.set_summary(f"Working… {done} of {self.batch_size}")
+                elif msg[0] == "dvdscan":
+                    self.dvd_scanned(msg[1], msg[2])
                 elif msg[0] == "finished":
                     self.finish()
         except queue.Empty:
@@ -994,6 +1098,86 @@ class App:
             self.stop()
             return
         self.root.destroy()
+
+
+class DvdPicker:
+    """Lists the titles found on a disc; the chosen ones are added to the batch."""
+
+    def __init__(self, app, src, titles):
+        self.app, self.src = app, Path(src)
+        self.titles = {str(t["title"]): t for t in titles if "error" not in t}
+        bad = len(titles) - len(self.titles)
+        ui = app.ui
+        self.win = win = tk.Toplevel(app.root)
+        win.title("DVD titles")
+        win.configure(bg="white")
+        win.transient(app.root)
+        win.geometry("780x540")
+        body = tk.Frame(win, bg="white")
+        body.pack(fill=tk.BOTH, expand=True, padx=15, pady=12)
+        tk.Label(body, text=video_cleanup.dvd_name(src), font=(ui, 14), fg=PRIMARY, bg="white",
+                 anchor="w").pack(fill=tk.X)
+        tk.Label(body, text="Choose the titles to convert (the longest is chosen for you; "
+                 "titles under two minutes are usually menus).", font=(ui, 10), fg=MUTED,
+                 bg="white", anchor="w").pack(fill=tk.X, pady=(0, 6))
+        wrap = tk.Frame(body, bg="white", highlightthickness=1, highlightbackground=BORDER)
+        wrap.pack(fill=tk.BOTH, expand=True)
+        cols = (("title", "Title", 50), ("length", "Length", 80), ("chapters", "Chapters", 90),
+                ("picture", "Picture", 80), ("audio", "Audio", 380))
+        self.tree = ttk.Treeview(wrap, columns=[c[0] for c in cols], show="headings",
+                                 selectmode="extended", height=7)
+        for key, text, width in cols:
+            self.tree.heading(key, text=text, anchor="w")
+            self.tree.column(key, width=width, anchor="w", stretch=key == "audio")
+        self.tree.pack(fill=tk.BOTH, expand=True)
+        sb = ThinScrollbar(wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        for key, t in self.titles.items():
+            v = t["video"]
+            audio = ", ".join(f"{c} {ch}ch {lang}" for c, ch, lang in t["audio"]) or "none"
+            self.tree.insert("", "end", iid=key, values=(
+                t["title"], video_cleanup.format_duration(t["duration"]), len(t["chapters"]),
+                f"{v['width']}x{v['height']}", audio))
+        longest = max(self.titles.values(), key=lambda t: t["duration"])
+        self.tree.selection_set(str(longest["title"]))
+        self.tree.see(str(longest["title"]))
+        if bad:
+            tk.Label(body, text=f"{bad} title(s) could not be read (a truncated or damaged "
+                     "disc image does this) and are not listed.", font=(ui, 10), fg=AMBER,
+                     bg="white", anchor="w").pack(fill=tk.X, pady=(4, 0))
+
+        row = tk.Frame(body, bg="white")
+        row.pack(fill=tk.X, pady=(10, 0))
+        tk.Label(row, text="Audio", font=(ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
+        most = max(len(t["audio"]) for t in self.titles.values())
+        self.v_audio = tk.StringVar(value="All tracks")
+        ttk.Combobox(row, textvariable=self.v_audio, state="readonly", width=11, font=(ui, 11),
+                     values=["All tracks"] + [f"Track {k}" for k in range(1, most + 1)]
+                     ).pack(side=tk.LEFT, padx=(6, 16))
+        tk.Label(row, text="Deinterlace", font=(ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
+        self.v_deint = tk.StringVar(value="Auto")
+        ttk.Combobox(row, textvariable=self.v_deint, state="readonly", width=8, font=(ui, 11),
+                     values=("Auto", "Always", "Off")).pack(side=tk.LEFT, padx=(6, 0))
+        tk.Label(body, text="Auto deinterlaces only the pictures the disc marks as interlaced. "
+                 "The crop, size, codec and quality options in the main window apply.",
+                 font=(ui, 9), fg=MUTED, bg="white", anchor="w", wraplength=700,
+                 justify="left").pack(fill=tk.X, pady=(4, 0))
+
+        btns = tk.Frame(body, bg="white")
+        btns.pack(fill=tk.X, pady=(12, 0))
+        app.button(btns, "Add to batch", self.add).pack(side=tk.LEFT)
+        app.button(btns, "Cancel", self.win.destroy, primary=False).pack(side=tk.LEFT, padx=10)
+        win.grab_set()
+        DvdPicker.last = self
+
+    def add(self):
+        chosen = [self.titles[i] for i in self.tree.selection()]
+        if not chosen:
+            messagebox.showinfo("Choose titles", "Select at least one title.", parent=self.win)
+            return
+        audio = 0 if self.v_audio.get() == "All tracks" else int(self.v_audio.get().split()[-1])
+        if self.app.add_dvd_titles(self.src, chosen, audio, self.v_deint.get().lower()):
+            self.win.destroy()
 
 
 class CropPreview:

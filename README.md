@@ -53,7 +53,7 @@ release; the workflow can also be started by hand from the Actions tab.
 Debian, Ubuntu and derivatives can install the `.deb` from the releases page:
 
 ```
-sudo apt install ./video-cleanup_1.1.0_all.deb
+sudo apt install ./video-cleanup_1.2.0_all.deb
 ```
 
 It pulls in Python 3, Tk and ffmpeg, adds a "Video Cleanup" menu entry, and installs two
@@ -120,6 +120,10 @@ skipped.
 | `--max-height PX` | Scale the picture down to at most PX high (never up), keeping its shape. Re-encodes the whole video. |
 | `--codec h264\|h265` | Codec for a whole-video re-encode (default `h264`). `h265` gives smaller files but fewer players can play it, and it implies a whole-video re-encode. |
 | `--preset NAME` | Encoder speed, `ultrafast` to `veryslow`. Slower gives a smaller file at the same quality. Default `medium` for a whole video, `slow` next to cuts. |
+| `--list-titles` | DVD: list the titles on the disc (length, chapters, picture, audio) and stop. |
+| `--title N` | DVD: the title to convert: a number, a list such as `1,3,5`, `all` (every title of two minutes or more) or `auto` (the longest; default). |
+| `--audio-track N` | DVD: keep only audio track N (default: all tracks). |
+| `--deinterlace auto\|always\|off` | DVD: `auto` deinterlaces only the pictures the disc marks as interlaced (default). |
 | `--keyframe-cuts` | Never re-encode. Ad cuts then land on keyframes, so up to about a second of ad may remain at a cut. Fastest. |
 | `-p`, `--pattern REGEX` | Case-insensitive regex for ad chapter titles. Default matches `ad`, `ads`, `advert`, `advertisement`, `advertising` (the whole title). |
 | `-n`, `--dry-run` | Show what would be kept; write nothing. |
@@ -192,6 +196,29 @@ error and leaves no partial output behind; the rest of the batch still runs.
   effect. A file with only a crop (no ads, no skips) is written as `<name> (cropped).mp4`.
 - Progress is shown as a percentage in the GUI while a cropped video is encoded.
 
+### Notes on DVDs
+
+Give an `.iso` image, a folder that holds `VIDEO_TS`, or a drive in place of a video file. A
+DVD is always re-encoded to an MP4 (there are no ads to cut), named
+`<disc> - title NN.mp4`:
+
+    video-cleanup-cli --list-titles film.iso
+    video-cleanup-cli --title 2 --max-height 576 film.iso
+
+- The title's chapters are kept; its audio is copied (AC-3 and the like) or converted to AAC
+  when MP4 can't hold it. DVD subtitles are pictures, so they are not carried over.
+- Crop, `--auto-crop`, `--max-height`, `--codec`, `--preset` and `--quality` work as for
+  other files.
+- Discs made of still pictures with narration or music (a slide for half a minute at a time)
+  are recognised and encoded at a constant frame rate, tuned for stills. A plain ffmpeg
+  conversion of such a disc squeezes the slides together because it discards timestamp jumps
+  over 10 seconds; this program turns that off for DVDs.
+- It needs ffmpeg 7.1 or newer built with libdvdnav and libdvdread (check with
+  `ffmpeg -demuxers | grep dvdvideo`). Copy-protected commercial discs also need libdvdcss,
+  which is not included, and this program does not try to get around the protection. Not
+  tried with a physical drive.
+- A truncated or damaged image lists only the titles that can be read.
+
 ### Notes on the skip options
 
 - `--skip-start` / `--skip-end` work on files that have no ad chapters too.
@@ -240,7 +267,10 @@ python3 video_cleanup_gui.py
    shows a frame with the crop outlined), re-encode the whole video, max height, codec
    (H.264 / H.265), preset, and quality (CRF). Crop, scaling and H.265 re-encode the whole
    video, and the list then shows its progress.
-2. Click **Add files…** or **Add folder…**. The chosen items are added to the batch list
+2. Click **Add files…** or **Add folder…**. (For a DVD, click **Add DVD…**, choose the
+   image or folder, and pick the titles, audio track and deinterlacing in the window that
+   lists them; each title becomes one item. Crop preview is not available for DVD titles, but
+   Auto-detect works.) The chosen items are added to the batch list
    **with a snapshot of those options**, so different items can have different options.
    Folders are expanded into individual files when added.
 3. Optionally choose an **output folder**. Leave it empty to save next to the originals.
@@ -292,7 +322,7 @@ mk_ssh project. The window icon is `video_cleanup.png` next to `video_cleanup_gu
 
 The version is set in one place: `__version__` in `video_cleanup.py`. It is shown under the
 title in the window, printed by `video-cleanup-cli --version`, and used for the installer and
-the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.1.0`) and
+the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.2.0`) and
 push the tag. The release workflow builds the Windows exe and installer and the `.deb`, and
 fails if the tag and `__version__` differ.
 
