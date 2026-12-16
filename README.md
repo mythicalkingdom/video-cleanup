@@ -115,6 +115,7 @@ skipped.
 | `--crop-left PX`, `--crop-right PX`, `--crop-top PX`, `--crop-bottom PX` | Crop that many pixels from each edge. This **re-encodes the whole video** (libx264, CRF 18), so it takes minutes instead of seconds; the audio is still copied. Cuts are exact. See below. |
 | `--reencode` | Re-encode the **whole video** (libx264) instead of copying it. Slow, but the cuts are exact and the quality is uniform. Implied by any crop. |
 | `--quality CRF` | x264 quality for everything that is re-encoded, 0-51: lower is better and bigger (18 near-lossless, 23 is x264's own default). Default: 18 for a whole video, 14 for the short stretches next to cuts. |
+| `--keep-ads` | Do not remove the advertisement chapters. Use it with the other options, for example `--keep-ads --crop-left 80` crops a video and leaves its ads in. |
 | `--auto-crop` | Find the borders that never change (black bars, or static margins such as the page around a screen capture) and crop them. Re-encodes the whole video. With `--dry-run` it only reports what it found. |
 | `--max-height PX` | Scale the picture down to at most PX high (never up), keeping its shape. Re-encodes the whole video. |
 | `--codec h264\|h265` | Codec for a whole-video re-encode (default `h264`). `h265` gives smaller files but fewer players can play it, and it implies a whole-video re-encode. |
@@ -221,7 +222,8 @@ error and leaves no partial output behind; the rest of the batch still runs.
 python3 video_cleanup_gui.py
 ```
 
-1. Set the **options** you want in the top panel: keyframe cuts, skip start / skip end
+1. Set the **options** you want in the top panel: remove ads (ticked by default; untick it
+   to crop, skip or re-encode a video and leave its ads in), keyframe cuts, skip start / skip end
    (tick the box and enter seconds), include subtitles, include subfolders, crop (pixels for the four edges, or **Auto-detect**; **Preview…**
    shows a frame with the crop outlined), re-encode the whole video, max height, codec
    (H.264 / H.265), preset, and quality (CRF). Crop, scaling and H.265 re-encode the whole

@@ -78,6 +78,11 @@ or bottom if the resulting size would be odd, because H.264 with 4:2:0 chroma ne
 dimensions; a note says so when this happens.
 Cropping re-encodes the whole video.
 .TP
+.B \-\-keep\-ads
+Do not remove the advertisement chapters, so the other options (a crop, a skip, a re-encode)
+can be used on their own.
+The chapters, advertisement ones included, are kept in the output.
+.TP
 .B \-\-auto\-crop
 Find the borders of the picture that never change, such as black bars or the static page
 around a screen capture, and crop them (the whole video is re-encoded).

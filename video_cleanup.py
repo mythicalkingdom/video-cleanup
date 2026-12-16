@@ -9,7 +9,7 @@ little of the ad may remain). --skip-start/--skip-end always cut on a keyframe.
 
 Usage:
     video_cleanup.py INPUT [INPUT ...] [-o OUTDIR] [-r] [--subtitles]
-                 [--skip-start SEC] [--skip-end SEC] [--keyframe-cuts]
+                 [--keep-ads] [--skip-start SEC] [--skip-end SEC] [--keyframe-cuts]
                  [--crop-left PX] [--crop-right PX] [--crop-top PX] [--crop-bottom PX]
                  [--auto-crop] [--max-height PX] [--codec h264|h265] [--preset NAME]
                  [--reencode] [--quality CRF] [-p PATTERN] [--dry-run]
@@ -62,6 +62,7 @@ class ProcessingError(Exception):
 
 @dataclass
 class Options:
+    remove_ads: bool = True       # cut out the advertisement chapters (False = --keep-ads)
     exact: bool = True            # re-encode the bits next to cuts (False = --keyframe-cuts)
     skip_start: float = 0         # seconds, cut at nearest keyframe (0 = off)
     skip_end: float = 0
@@ -618,12 +619,13 @@ def process(src, outdir, opts, log=print, progress=None):
     progress(fraction) is called while a cropped video is being re-encoded."""
     src, outdir = Path(src), Path(outdir)
     rx = re.compile(opts.pattern, re.I)
-    is_ad = lambda title: bool(rx.search(title))
+    is_ad = (lambda title: bool(rx.search(title))) if opts.remove_ads else (lambda title: False)
     chapters, duration = get_chapters(src)
     ads = [(s, e, t) for s, e, t in chapters if is_ad(t)]
     if not ads and not opts.skip_start and not opts.skip_end and not opts.transforms:
-        log(f"{src.name}: no advertisement chapters, skipping")
-        return "skipped", "no advertisement chapters"
+        reason = "no advertisement chapters" if opts.remove_ads else "nothing to do"
+        log(f"{src.name}: {reason}, skipping")
+        return "skipped", reason
     vinfo = probe_video(src)
 
     ranges = keep_ranges(chapters, is_ad, duration)
@@ -679,7 +681,7 @@ def process(src, outdir, opts, log=print, progress=None):
             "are not used)")
 
     removed = content_end - sum(e - s for s, e in ranges)
-    log(f"{src.name}: {len(ads)} ad chapter(s)"
+    log(f"{src.name}: " + (f"{len(ads)} ad chapter(s)" if opts.remove_ads else "keeping ads")
         + (f", start cut at keyframe {lo:.3f}s" if opts.skip_start else "")
         + (f", end cut at keyframe {hi:.3f}s" if opts.skip_end else "")
         + f"; removing {removed:.1f}s, keeping {len(ranges)} segment(s)")
@@ -828,6 +830,9 @@ def main():
                     help="encoder speed: " + ", ".join(PRESETS) + ". Slower gives a "
                          "smaller file at the same quality (default: medium for a whole "
                          "video, slow next to cuts)")
+    ap.add_argument("--keep-ads", action="store_true",
+                    help="do not remove the advertisement chapters (for use with the other "
+                         "options, such as --crop-left or --skip-start)")
     ap.add_argument("--keyframe-cuts", action="store_true",
                     help="never re-encode; cut ads on keyframes (a bit of ad may remain)")
     ap.add_argument("-p", "--pattern", default=DEFAULT_PATTERN,
@@ -841,7 +846,7 @@ def main():
         sys.exit(0)
     args = ap.parse_args()
 
-    opts = Options(exact=not args.keyframe_cuts, skip_start=args.skip_start,
+    opts = Options(remove_ads=not args.keep_ads, exact=not args.keyframe_cuts, skip_start=args.skip_start,
                    skip_end=args.skip_end, subtitles=args.subtitles,
                    pattern=args.pattern, dry_run=args.dry_run,
                    crop_left=args.crop_left, crop_right=args.crop_right,

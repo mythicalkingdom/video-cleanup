@@ -264,6 +264,7 @@ class App:
         self.counts = {"done": 0, "skipped": 0, "failed": 0}
         self.batch_size = 0
 
+        self.v_remove_ads = tk.BooleanVar(value=True)
         self.v_keyframe = tk.BooleanVar(value=False)
         self.v_start_on = tk.BooleanVar(value=False)
         self.v_end_on = tk.BooleanVar(value=False)
@@ -363,8 +364,6 @@ class App:
         head.pack(fill=tk.X, pady=(0, 8))
         tk.Label(head, text="Video Cleanup", font=(ui, 18), fg=PRIMARY, bg="white"
                  ).pack(side=tk.LEFT)
-        tk.Label(head, text="remove advertisement chapters without re-encoding",
-                 font=(ui, 10), fg=MUTED, bg="white").pack(side=tk.LEFT, padx=(12, 0), pady=(8, 0))
         self.btn_close = self.button(head, "Close", self.on_close)
         self.btn_close.pack(side=tk.RIGHT)
 
@@ -373,20 +372,23 @@ class App:
         outer.pack(fill=tk.X, pady=(0, 10))
         opt = tk.Frame(box, bg="white")
         opt.pack(fill=tk.X, padx=12, pady=8)
+        ttk.Checkbutton(opt, text="Remove ads (the advertisement chapters)",
+                        variable=self.v_remove_ads).grid(
+            row=0, column=0, columnspan=4, sticky="w", pady=2)
         self.cb_keyframe = ttk.Checkbutton(
             opt, text="Keyframe cuts only (no re-encoding; a little ad may remain)",
             variable=self.v_keyframe)
-        self.cb_keyframe.grid(row=0, column=0, columnspan=4, sticky="w", pady=2)
-        self.start_entry = self.seconds_row(opt, 1, "Skip start", self.v_start_on, self.v_start)
-        self.end_entry = self.seconds_row(opt, 2, "Skip end", self.v_end_on, self.v_end)
+        self.cb_keyframe.grid(row=1, column=0, columnspan=4, sticky="w", pady=2)
+        self.start_entry = self.seconds_row(opt, 2, "Skip start", self.v_start_on, self.v_start)
+        self.end_entry = self.seconds_row(opt, 3, "Skip end", self.v_end_on, self.v_end)
         ttk.Checkbutton(opt, text="Include subtitles", variable=self.v_subs).grid(
-            row=3, column=0, columnspan=2, sticky="w", pady=2)
+            row=4, column=0, columnspan=2, sticky="w", pady=2)
         ttk.Checkbutton(opt, text="Include subfolders (for folders)",
                         variable=self.v_recursive).grid(
-            row=3, column=2, columnspan=2, sticky="w", pady=2)
+            row=4, column=2, columnspan=2, sticky="w", pady=2)
         opt.columnconfigure(3, weight=1)        # extra width goes to the last column
         crop = tk.Frame(opt, bg="white")
-        crop.grid(row=4, column=0, columnspan=4, sticky="w", pady=2)
+        crop.grid(row=5, column=0, columnspan=4, sticky="w", pady=2)
         self.cb_crop = ttk.Checkbutton(crop, text="Crop (pixels)", variable=self.v_crop_on)
         self.cb_crop.pack(side=tk.LEFT, padx=(0, 8))
         self.crop_entries = []
@@ -403,7 +405,7 @@ class App:
         self.btn_preview.pack(side=tk.LEFT)
 
         enc = tk.Frame(opt, bg="white")
-        enc.grid(row=5, column=0, columnspan=4, sticky="w", pady=2)
+        enc.grid(row=6, column=0, columnspan=4, sticky="w", pady=2)
         self.cb_reencode = ttk.Checkbutton(enc, text="Re-encode the whole video",
                                            variable=self.v_reencode)
         self.cb_reencode.pack(side=tk.LEFT, padx=(0, 14))
@@ -415,7 +417,7 @@ class App:
                  font=(self.ui, 10), fg=MUTED, bg="white").pack(side=tk.LEFT, padx=(8, 0))
 
         enc2 = tk.Frame(opt, bg="white")
-        enc2.grid(row=6, column=0, columnspan=4, sticky="w", pady=2)
+        enc2.grid(row=7, column=0, columnspan=4, sticky="w", pady=2)
         tk.Label(enc2, text="Codec", font=(self.ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
         self.codec_box = ttk.Combobox(enc2, textvariable=self.v_codec, state="readonly",
                                       values=("H.264", "H.265"), width=7, font=(self.ui, 11))
@@ -669,7 +671,7 @@ class App:
                 return None
         preset = self.v_preset.get()
         return video_cleanup.Options(
-            exact=not self.v_keyframe.get(), skip_start=secs[0], skip_end=secs[1],
+            remove_ads=self.v_remove_ads.get(), exact=not self.v_keyframe.get(), skip_start=secs[0], skip_end=secs[1],
             subtitles=self.v_subs.get(), reencode=self.v_reencode.get(), quality=quality,
             preset=None if preset == "default" else preset,
             codec="h265" if self.v_codec.get() == "H.265" else "h264",
@@ -679,6 +681,8 @@ class App:
     @staticmethod
     def describe(opts, recursive):
         parts = ["keyframe cuts" if not opts.exact else "exact cuts"]
+        if not opts.remove_ads:
+            parts.insert(0, "keep ads")
         if opts.skip_start:
             parts.append(f"skip start {opts.skip_start:g}s")
         if opts.skip_end:
