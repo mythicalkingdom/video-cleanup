@@ -909,8 +909,8 @@ class CropPreview:
                       font=(ui, 11)).pack(side=tk.LEFT, padx=(0, 12))
         self.btn_detect = app.button(fields, "Detect borders", self.detect, primary=False)
         self.btn_detect.pack(side=tk.LEFT)
-        self.result = tk.StringVar(value="Only black borders can be detected. For other margins, "
-                                   "type the pixels; the outline shows what is kept.")
+        self.result = tk.StringVar(value="Detection finds borders that never change (black bars, static margins). "
+                                   "Check the outline, or type the pixels yourself.")
         tk.Label(win, textvariable=self.result, font=(ui, 10), fg=MUTED, bg="white",
                  wraplength=self.shown_w, justify="left").pack(anchor="w", padx=15, pady=(8, 0))
 
@@ -975,8 +975,8 @@ class CropPreview:
         self.win.configure(cursor="")
         for side, v in zip(SIDES, found):
             self.vars[side].set(str(v))
-        self.result.set("No black borders found." if not any(found) else
-                        "Found black borders: left %d, right %d, top %d, bottom %d." % found)
+        self.result.set("No unchanging borders found." if not any(found) else
+                        "Found unchanging borders: left %d, right %d, top %d, bottom %d." % found)
 
     def apply(self):
         vals = self.values()

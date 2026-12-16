@@ -77,7 +77,7 @@ class Options:
     preset: str | None = None     # encoder speed preset (ultrafast ... veryslow); None = automatic
     codec: str = "h264"           # "h265" re-encodes the whole video as HEVC
     max_height: int = 0           # scale the whole video down to at most this height (0 = off)
-    auto_crop: bool = False       # find black borders and crop them (re-encodes the whole video)
+    auto_crop: bool = False       # find the unchanging borders and crop them (re-encodes everything)
 
     @property
     def crop_active(self):
@@ -274,14 +274,18 @@ def extract_frame(src, t, dst, max_width=None):
 _CROP_RX = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
 
 
-def detect_crop(src, vinfo, ranges, samples=7):
-    """Find black borders. Samples the picture at evenly spaced points inside the kept
-    ranges and returns (left, right, top, bottom) in pixels: the borders that are black
-    in every sample, so a dark scene can't cause too much to be cut."""
+def detect_crop(src, vinfo, ranges, samples=9):
+    """Find the borders of the picture that never change (black bars, but also static
+    margins such as the page around a screen capture). Short bursts of frames are taken at
+    evenly spaced points inside the kept ranges; ffmpeg's difference between successive
+    frames is black wherever nothing moves, and the area that changes in any burst is the
+    picture. Returns (left, right, top, bottom) in pixels. Using the union of all bursts
+    means a still scene can't cause too much to be cut."""
     w0, h0 = int(vinfo["width"]), int(vinfo["height"])
     total = sum(e - s for s, e in ranges)
     x0, y0, x1, y1 = w0, h0, 0, 0
     found = False
+    outliers = True                           # older ffmpeg builds lack max_outliers
     for i in range(samples):
         pos = (i + 0.5) / samples * total
         for s, e in ranges:                       # map into the kept ranges
@@ -291,19 +295,28 @@ def detect_crop(src, vinfo, ranges, samples=7):
             pos -= e - s
         else:
             continue
-        err = _run(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{t:.3f}", "-i", str(src),
-                    "-t", "2", "-an", "-vf", "cropdetect=limit=24:round=2:reset=0",
-                    "-f", "null", "-"], want_stderr=True)
+        err = None
+        while err is None:
+            vf = ("fps=4,tblend=all_mode=difference,cropdetect=limit=6:round=2:reset=0"
+                  + (":max_outliers=4" if outliers else ""))
+            try:
+                err = _run(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{t:.3f}", "-i",
+                            str(src), "-t", "3", "-an", "-vf", vf, "-f", "null", "-"],
+                           want_stderr=True)
+            except ProcessingError:
+                if not outliers:
+                    raise
+                outliers = False                  # retry without that option
         hits = _CROP_RX.findall(err)
         if not hits:
-            continue
+            continue                              # nothing moved in this burst
         w, h, x, y = map(int, hits[-1])
         if w < 16 or h < 16:
             continue
         found = True
         x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x + w), max(y1, y + h)
-    if not found:
-        return 0, 0, 0, 0
+    if not found or (x1 - x0) < w0 / 2 or (y1 - y0) < h0 / 2:
+        return 0, 0, 0, 0       # nothing found, or an implausibly small "picture"
     sides = [x0, w0 - x1, y0, h0 - y1]
     return tuple(v if v >= 2 else 0 for v in sides)       # ignore 1-pixel noise
 
@@ -624,7 +637,7 @@ def process(src, outdir, opts, log=print, progress=None):
                        crop_top=found[2], crop_bottom=found[3])
         log("    automatic crop: " + (f"left {found[0]}, right {found[1]}, top {found[2]}, "
                                       f"bottom {found[3]}" if found != (0, 0, 0, 0)
-                                      else "no black borders found"))
+                                      else "no unchanging borders found"))
     filters, size = [], (int(vinfo["width"]), int(vinfo["height"]))
     crop_vf = None
     if opts.crop_active:
@@ -784,7 +797,8 @@ def main():
                          "better and bigger (18 near-lossless, 23 x264's default). "
                          "Default: 18 for a whole video, 14 next to cuts")
     ap.add_argument("--auto-crop", action="store_true",
-                    help="find black borders and crop them (re-encodes the whole video); "
+                    help="find the borders that never change (black bars, static margins) and crop "
+                         "them (re-encodes the whole video); "
                          "with --dry-run it only reports what it found")
     ap.add_argument("--max-height", type=nonneg_int, default=0, metavar="PX",
                     help="scale the picture down to at most PX high (re-encodes the whole "

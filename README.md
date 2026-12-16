@@ -115,7 +115,7 @@ skipped.
 | `--crop-left PX`, `--crop-right PX`, `--crop-top PX`, `--crop-bottom PX` | Crop that many pixels from each edge. This **re-encodes the whole video** (libx264, CRF 18), so it takes minutes instead of seconds; the audio is still copied. Cuts are exact. See below. |
 | `--reencode` | Re-encode the **whole video** (libx264) instead of copying it. Slow, but the cuts are exact and the quality is uniform. Implied by any crop. |
 | `--quality CRF` | x264 quality for everything that is re-encoded, 0-51: lower is better and bigger (18 near-lossless, 23 is x264's own default). Default: 18 for a whole video, 14 for the short stretches next to cuts. |
-| `--auto-crop` | Find black borders and crop them. Re-encodes the whole video. With `--dry-run` it only reports what it found. |
+| `--auto-crop` | Find the borders that never change (black bars, or static margins such as the page around a screen capture) and crop them. Re-encodes the whole video. With `--dry-run` it only reports what it found. |
 | `--max-height PX` | Scale the picture down to at most PX high (never up), keeping its shape. Re-encodes the whole video. |
 | `--codec h264\|h265` | Codec for a whole-video re-encode (default `h264`). `h265` gives smaller files but fewer players can play it, and it implies a whole-video re-encode. |
 | `--preset NAME` | Encoder speed, `ultrafast` to `veryslow`. Slower gives a smaller file at the same quality. Default `medium` for a whole video, `slow` next to cuts. |
@@ -164,10 +164,16 @@ error and leaves no partial output behind; the rest of the batch still runs.
 
 ### Notes on cropping
 
-- `--auto-crop` samples the picture at seven points inside the parts that are kept and
-  crops only the borders that are black in **all** of them, so a dark scene can't cause
-  too much to be cut. It finds black bars only. A web page's side margins, for example,
-  are not black, so measure them (see below) or use the GUI's preview.
+- `--auto-crop` looks for the parts of the picture that **never change**, not just black
+  ones, so it also finds static margins such as the web page around a screen capture. It
+  takes nine short bursts of frames at points inside the parts that are kept and crops
+  only what stayed unchanged in **all** of them, so a still scene or a dark one can't
+  cause too much to be cut.
+- What it can get wrong: something at the edge that is really part of the picture but
+  never changes (a permanent graphic along one side) is cropped too, and a margin with
+  a clock or an animation in it is not found. Check the result with `--dry-run` or the
+  GUI's **Preview…**, which shows the crop on a frame. A result that would leave less
+  than half the picture is ignored.
 
 - Give the number of pixels to remove from each edge, for example
   `--crop-left 80 --crop-right 80` turns a 640x360 video into 480x360.

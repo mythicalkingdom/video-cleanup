@@ -79,10 +79,13 @@ dimensions; a note says so when this happens.
 Cropping re-encodes the whole video.
 .TP
 .B \-\-auto\-crop
-Find black borders and crop them (the whole video is re-encoded).
-The picture is sampled at seven points inside the kept parts, and only the borders that
-are black in all of them are cropped.
-Only black borders can be found.
+Find the borders of the picture that never change, such as black bars or the static page
+around a screen capture, and crop them (the whole video is re-encoded).
+Nine short bursts of frames are taken inside the kept parts, and only what stayed unchanged
+in all of them is cropped.
+A permanent graphic along an edge is cropped too, and a margin that contains an animation is
+not found; check the result with
+.BR \-\-dry\-run .
 With
 .B \-\-dry\-run
 the result is only reported.
