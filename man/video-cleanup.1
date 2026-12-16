@@ -30,13 +30,29 @@ For folders, also process the subfolders.
 .B Crop (pixels)
 Pixels to remove from the left, right, top and bottom edges.
 This re-encodes the whole video, which takes a while; the list shows a percentage.
+Tick
+.B Auto-detect
+to find black borders for each file, or press
+.B Preview\&...
+to see a frame of a video with the crop outlined, drag the slider to another frame, type the
+pixels or press
+.BR "Detect borders" ,
+and then
+.BR "Use these values" .
 .TP
 .B Re-encode the whole video
 Re-encode everything instead of copying it.
 .TP
+.B Max height
+Scale the picture down to at most that many pixels high.
+.TP
+.B Codec, Preset
+H.264 or H.265 for a whole-video re-encode (H.265 re-encodes the whole video), and the
+encoder speed.
+.TP
 .B Quality (CRF)
 x264 quality from 0 to 51; lower is better and bigger.
-The default is 18 for a whole video and 14 next to cuts.
+The default is 18 for a whole H.264 video, 22 for H.265, and 14 next to cuts.
 .SS Output
 The output folder is set under the list.
 When it is empty each result is saved next to its original.

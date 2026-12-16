@@ -87,8 +87,10 @@ for example `<name> (no ads) (1).mp4`.
 
 ### What is not carried over
 
-Chapter markers, cover art and other metadata are dropped. Subtitles are dropped unless
-you ask for them (see `--subtitles`).
+The **chapters** (minus the advertisement ones, re-timed to the new video) and the file's
+**tags** (title, artist, comment, and so on) are kept, as is each audio track's language.
+Cover art and per-stream tags other than the language are not. Subtitles are dropped
+unless you ask for them (see `--subtitles`).
 
 ## Command line
 
@@ -113,6 +115,10 @@ skipped.
 | `--crop-left PX`, `--crop-right PX`, `--crop-top PX`, `--crop-bottom PX` | Crop that many pixels from each edge. This **re-encodes the whole video** (libx264, CRF 18), so it takes minutes instead of seconds; the audio is still copied. Cuts are exact. See below. |
 | `--reencode` | Re-encode the **whole video** (libx264) instead of copying it. Slow, but the cuts are exact and the quality is uniform. Implied by any crop. |
 | `--quality CRF` | x264 quality for everything that is re-encoded, 0-51: lower is better and bigger (18 near-lossless, 23 is x264's own default). Default: 18 for a whole video, 14 for the short stretches next to cuts. |
+| `--auto-crop` | Find black borders and crop them. Re-encodes the whole video. With `--dry-run` it only reports what it found. |
+| `--max-height PX` | Scale the picture down to at most PX high (never up), keeping its shape. Re-encodes the whole video. |
+| `--codec h264\|h265` | Codec for a whole-video re-encode (default `h264`). `h265` gives smaller files but fewer players can play it, and it implies a whole-video re-encode. |
+| `--preset NAME` | Encoder speed, `ultrafast` to `veryslow`. Slower gives a smaller file at the same quality. Default `medium` for a whole video, `slow` next to cuts. |
 | `--keyframe-cuts` | Never re-encode. Ad cuts then land on keyframes, so up to about a second of ad may remain at a cut. Fastest. |
 | `-p`, `--pattern REGEX` | Case-insensitive regex for ad chapter titles. Default matches `ad`, `ads`, `advert`, `advertisement`, `advertising` (the whole title). |
 | `-n`, `--dry-run` | Show what would be kept; write nothing. |
@@ -143,15 +149,35 @@ error and leaves no partial output behind; the rest of the batch still runs.
 - The video must be H.264 for the normal cutting; a whole-video re-encode accepts any
   codec ffmpeg can decode, and writes H.264.
 
+### Notes on H.265, presets and scaling
+
+- `--codec h265` writes HEVC (tagged `hvc1`, which Apple players and TVs expect). The file
+  is typically 30-50% smaller at a similar look, but it takes longer to encode, and some
+  older players and TVs can't play it. Windows needs the HEVC video extension. H.264 stays
+  the default.
+- The default quality is CRF 18 for H.264 and 22 for H.265 (x265's numbers run higher for
+  the same look). `--quality` overrides it.
+- `--preset` trades time for size: `fast` is quicker, `slow` or `slower` gives smaller files.
+- `--max-height 720` shrinks a 1080p video to 720p (width follows, kept even). A picture
+  that is already that small or smaller is left alone, and then nothing is re-encoded.
+- Crop and scaling combine: the crop is applied first, then the scaling.
+
 ### Notes on cropping
+
+- `--auto-crop` samples the picture at seven points inside the parts that are kept and
+  crops only the borders that are black in **all** of them, so a dark scene can't cause
+  too much to be cut. It finds black bars only. A web page's side margins, for example,
+  are not black, so measure them (see below) or use the GUI's preview.
 
 - Give the number of pixels to remove from each edge, for example
   `--crop-left 80 --crop-right 80` turns a 640x360 video into 480x360.
 - Odd values are adjusted: left/top are rounded down to even numbers, and one more pixel is
   taken from the right/bottom if needed, because H.264 (4:2:0) needs an even width and height.
   The program says so when it does this.
-- Use `--dry-run` to see the resulting size first. To measure the pixels, save a frame
-  (`ffmpeg -ss 60 -i video.mp4 -frames:v 1 frame.png`) and look at it in an image viewer.
+- Use `--dry-run` to see the resulting size first. In the GUI, **Preview…** shows a frame
+  with the crop outlined; type values or press **Detect borders**. To measure by hand, save a
+  frame (`ffmpeg -ss 60 -i video.mp4 -frames:v 1 frame.png`) and look at it in an image
+  viewer.
 - With a crop the whole video is re-encoded in one pass, so `--keyframe-cuts` has no
   effect. A file with only a crop (no ads, no skips) is written as `<name> (cropped).mp4`.
 - Progress is shown as a percentage in the GUI while a cropped video is encoded.
@@ -187,7 +213,10 @@ python3 video_cleanup_gui.py
 ```
 
 1. Set the **options** you want in the top panel: keyframe cuts, skip start / skip end
-   (tick the box and enter seconds), include subtitles, include subfolders, re-encode the whole video, quality (CRF), crop (pixels for the left, right, top and bottom edges; the whole video is then re-encoded and the list shows its progress).
+   (tick the box and enter seconds), include subtitles, include subfolders, crop (pixels for the four edges, or **Auto-detect**; **Preview…**
+   shows a frame with the crop outlined), re-encode the whole video, max height, codec
+   (H.264 / H.265), preset, and quality (CRF). Crop, scaling and H.265 re-encode the whole
+   video, and the list then shows its progress.
 2. Click **Add files…** or **Add folder…**. The chosen items are added to the batch list
    **with a snapshot of those options**, so different items can have different options.
    Folders are expanded into individual files when added.

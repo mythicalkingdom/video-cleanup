@@ -11,6 +11,7 @@ Usage:
     video_cleanup.py INPUT [INPUT ...] [-o OUTDIR] [-r] [--subtitles]
                  [--skip-start SEC] [--skip-end SEC] [--keyframe-cuts]
                  [--crop-left PX] [--crop-right PX] [--crop-top PX] [--crop-bottom PX]
+                 [--auto-crop] [--max-height PX] [--codec h264|h265] [--preset NAME]
                  [--reencode] [--quality CRF] [-p PATTERN] [--dry-run]
 
 INPUT is a video file, or a folder (video files directly inside it; with -r also all
@@ -22,7 +23,8 @@ ffprobe on PATH.
 
 Cropping (--crop-left/right/top/bottom, in pixels) and --reencode re-encode the whole video
 (libx264, CRF 18 unless --quality says otherwise), so they take minutes instead of
-seconds; the audio is still copied.
+seconds; the audio is still copied. --auto-crop, --max-height and --codec h265 do the same.
+Chapters (without the ads) and the file's tags are kept in the output.
 
 The functions here are also used by video_cleanup_gui.py.
 """
@@ -35,11 +37,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 DEFAULT_PATTERN = r"^\s*ad(vert(isement|ising)?)?s?\s*$"
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv"}
+PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow",
+           "slower", "veryslow")
 OUT_SUFFIXES = (" (no ads)", " (trimmed)", " (cropped)", " (reencoded)")
 OUT_RX = re.compile(r" \((no ads|trimmed|cropped|reencoded)\)( \(\d+\))?$")   # names we produce ourselves
 TEXT_SUB_CODECS = {"mov_text", "subrip", "srt", "ass", "ssa", "webvtt", "text"}
@@ -69,11 +73,21 @@ class Options:
     crop_top: int = 0
     crop_bottom: int = 0
     reencode: bool = False        # re-encode the whole video (always done when cropping)
-    quality: int | None = None    # x264 CRF 0-51 (lower = better, bigger); None = automatic
+    quality: int | None = None    # x264/x265 CRF 0-51 (lower = better, bigger); None = automatic
+    preset: str | None = None     # encoder speed preset (ultrafast ... veryslow); None = automatic
+    codec: str = "h264"           # "h265" re-encodes the whole video as HEVC
+    max_height: int = 0           # scale the whole video down to at most this height (0 = off)
+    auto_crop: bool = False       # find black borders and crop them (re-encodes the whole video)
 
     @property
     def crop_active(self):
         return bool(self.crop_left or self.crop_right or self.crop_top or self.crop_bottom)
+
+    @property
+    def transforms(self):
+        """True if any option asks for the whole video to be re-encoded."""
+        return (self.reencode or self.crop_active or self.auto_crop or self.max_height > 0
+                or self.codec == "h265")
 
 
 # ---------------------------------------------------------------- tools
@@ -101,7 +115,7 @@ def find_tool(name):
     return None
 
 
-def check_dependencies(exact=True):
+def check_dependencies(exact=True, hevc=False):
     """Raise DependencyError with a helpful message if ffmpeg/ffprobe can't be used."""
     missing = [t for t in ("ffmpeg", "ffprobe") if find_tool(t) is None]
     if missing:
@@ -113,15 +127,19 @@ def check_dependencies(exact=True):
             "  Debian/Ubuntu:  sudo apt install ffmpeg\n"
             "  macOS (Homebrew):  brew install ffmpeg\n"
             "Or put ffmpeg and ffprobe in the same folder as this program.")
-    if exact:
+    if exact or hevc:
         try:
             enc = _run(["ffmpeg", "-hide_banner", "-encoders"])
         except ProcessingError:
             enc = ""
-        if "libx264" not in enc:
+        if exact and "libx264" not in enc:
             raise DependencyError(
                 "Your ffmpeg was built without the libx264 encoder, which exact cuts need.\n"
                 "Install a full ffmpeg build, or use keyframe cuts (--keyframe-cuts).")
+        if hevc and "libx265" not in enc:
+            raise DependencyError(
+                "Your ffmpeg was built without the libx265 encoder, which H.265 needs.\n"
+                "Install a full ffmpeg build, or use H.264.")
 
 
 # Windows: don't flash a console window for every ffmpeg/ffprobe call from the GUI
@@ -129,7 +147,7 @@ _NO_WINDOW = ({"creationflags": subprocess.CREATE_NO_WINDOW}
               if sys.platform == "win32" else {})
 
 
-def _run(cmd, cwd=None):
+def _run(cmd, cwd=None, want_stderr=False):
     exe = find_tool(cmd[0]) or cmd[0]
     # utf-8 explicitly: the Windows default code page can't decode ffprobe's output;
     # stdin=DEVNULL: a windowed (no console) app has no valid stdin to hand down
@@ -138,7 +156,7 @@ def _run(cmd, cwd=None):
     if r.returncode:
         tail = r.stderr.strip()[-600:] or f"exit code {r.returncode}"
         raise ProcessingError(f"{cmd[0]} failed: {tail}")
-    return r.stdout
+    return r.stderr if want_stderr else r.stdout
 
 
 def run_ffmpeg(*args, cwd=None):
@@ -197,6 +215,19 @@ def crop_filter(opts, vinfo, log):
     return f"crop={w}:{h}:{l}:{t}", (w, h)
 
 
+def default_crf(whole, codec):
+    """CRF used when --quality is not given. x265 needs a higher number than x264 for the
+    same look (22 is about as good as x264 at 18)."""
+    if not whole:
+        return 14             # the short stretches next to cuts: tiny, so very high quality
+    return 22 if codec == "h265" else 18
+
+
+def scale_filter(max_height):
+    """Scale down (never up) to at most max_height, keeping the aspect ratio."""
+    return f"scale=-2:'min(ih,{int(max_height)})':flags=lanczos"
+
+
 # ---------------------------------------------------------------- probing
 
 def get_chapters(path):
@@ -215,6 +246,99 @@ def probe_video(path):
     if not streams:
         raise ProcessingError("no video stream found")
     return streams[0]
+
+
+def get_tags(path):
+    """Global metadata tags of the file (title, artist, ... minus ones the muxer rewrites)."""
+    data = json.loads(_run(["ffprobe", "-v", "error", "-show_entries", "format_tags",
+                            "-of", "json", str(path)]))
+    skip = {"major_brand", "minor_version", "compatible_brands", "encoder"}
+    return {k: v for k, v in data.get("format", {}).get("tags", {}).items()
+            if k.lower() not in skip}
+
+
+def describe_video(path, pattern=DEFAULT_PATTERN):
+    """(video info, duration, kept ranges) for the GUI's crop preview."""
+    chapters, duration = get_chapters(path)
+    rx = re.compile(pattern, re.I)
+    return (probe_video(path), duration,
+            keep_ranges(chapters, lambda t: bool(rx.search(t)), duration))
+
+
+def extract_frame(src, t, dst, max_width=None):
+    """Save the frame at time t as a PNG (scaled down to max_width if given)."""
+    vf = ["-vf", f"scale='min({int(max_width)},iw)':-1"] if max_width else []
+    run_ffmpeg("-ss", f"{max(t, 0):.3f}", "-i", str(src), "-frames:v", "1", *vf, str(dst))
+
+
+_CROP_RX = re.compile(r"crop=(\d+):(\d+):(\d+):(\d+)")
+
+
+def detect_crop(src, vinfo, ranges, samples=7):
+    """Find black borders. Samples the picture at evenly spaced points inside the kept
+    ranges and returns (left, right, top, bottom) in pixels: the borders that are black
+    in every sample, so a dark scene can't cause too much to be cut."""
+    w0, h0 = int(vinfo["width"]), int(vinfo["height"])
+    total = sum(e - s for s, e in ranges)
+    x0, y0, x1, y1 = w0, h0, 0, 0
+    found = False
+    for i in range(samples):
+        pos = (i + 0.5) / samples * total
+        for s, e in ranges:                       # map into the kept ranges
+            if pos < e - s:
+                t = s + pos
+                break
+            pos -= e - s
+        else:
+            continue
+        err = _run(["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{t:.3f}", "-i", str(src),
+                    "-t", "2", "-an", "-vf", "cropdetect=limit=24:round=2:reset=0",
+                    "-f", "null", "-"], want_stderr=True)
+        hits = _CROP_RX.findall(err)
+        if not hits:
+            continue
+        w, h, x, y = map(int, hits[-1])
+        if w < 16 or h < 16:
+            continue
+        found = True
+        x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x + w), max(y1, y + h)
+    if not found:
+        return 0, 0, 0, 0
+    sides = [x0, w0 - x1, y0, h0 - y1]
+    return tuple(v if v >= 2 else 0 for v in sides)       # ignore 1-pixel noise
+
+
+def retime_chapters(chapters, ranges, is_ad):
+    """The non-ad chapters as they sit in the output: clipped to the kept ranges and
+    shifted by the time removed before them. Pieces of one chapter split by an ad are
+    joined again."""
+    out, cum = [], 0.0
+    for rs, re_ in ranges:
+        for cs, ce, title in chapters:
+            if is_ad(title):
+                continue
+            lo, hi = max(cs, rs), min(ce, re_)
+            if hi - lo > 0.001:
+                a, b = cum + lo - rs, cum + hi - rs
+                if out and out[-1][2] == title and abs(out[-1][1] - a) < 0.01:
+                    out[-1] = (out[-1][0], b, title)
+                else:
+                    out.append((a, b, title))
+        cum += re_ - rs
+    return out
+
+
+def write_ffmetadata(path, tags, chapters):
+    """Write tags and chapters in ffmpeg's metadata file format."""
+    def esc(text):
+        for ch in "\\=;#\n":
+            text = text.replace(ch, "\\" + ch)
+        return text
+    lines = [";FFMETADATA1"] + [f"{k}={esc(v)}" for k, v in tags.items()]
+    for a, b, title in chapters:
+        lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={round(a * 1000)}",
+                  f"END={round(b * 1000)}", f"title={esc(title)}"]
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def video_packets(path, t0, t1):
@@ -349,15 +473,18 @@ def build_subtitles(src, ranges, tmp, log):
 
 # ---------------------------------------------------------------- cutting
 
-def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, crop_vf=None,
-                 progress=None, whole=False, quality=None):
+def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
+                 progress=None, whole=False, quality=None, codec="h264", preset=None):
     """Cut the kept ranges into a video track and an audio track (lists of MPEG-TS
     pieces whose timestamps are the originals minus the ad time removed before them).
-    With whole=True (or a crop_vf) every kept range is re-encoded in one pass, through the
-    crop filter if there is one, cut exactly; progress(fraction) is then called as it goes.
-    quality is the x264 CRF (automatic: 18 for a whole video, 14 for the short stretches
-    next to cuts). Returns (video, audio pieces)."""
-    whole = whole or bool(crop_vf)
+    With whole=True (or a vf filter chain, such as crop/scale) every kept range is
+    re-encoded in one pass, cut exactly, as H.264 or (codec="h265") H.265;
+    progress(fraction) is then called as it goes. quality is the CRF and preset the encoder
+    speed (automatic: see default_crf; medium for a whole video, slow for the short
+    stretches next to cuts). Returns (video, audio pieces)."""
+    whole = whole or bool(vf)
+    if codec == "h265" and not whole:
+        raise ProcessingError("H.265 needs the whole video to be re-encoded")
     if exact and not whole and vinfo.get("codec_name") != "h264":
         log(f"    warning: video is {vinfo.get('codec_name')}, not h264; "
             "cutting on keyframes instead")
@@ -381,13 +508,18 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, crop_vf=None,
 
     # short stretches next to cuts: slow preset, very high quality (they are tiny);
     # a whole video: medium preset, CRF 18 (visually near-lossless, much faster)
-    crf = quality if quality is not None else (18 if whole else 14)
-    enc = ["-c:v", "libx264", "-preset", "medium" if whole else "slow", "-crf", str(crf),
+    crf = quality if quality is not None else default_crf(whole, codec)
+    speed = preset or ("medium" if whole else "slow")
+    hevc = codec == "h265"
+    enc = ["-c:v", "libx265" if hevc else "libx264", "-preset", speed, "-crf", str(crf),
            "-pix_fmt", vinfo.get("pix_fmt", "yuv420p"), "-fps_mode", "passthrough"]
-    if vinfo.get("profile", "").lower() in ("baseline", "main", "high"):
-        enc += ["-profile:v", vinfo["profile"].lower()]
-    if str(vinfo.get("level", "")).isdigit() and int(vinfo["level"]) > 0:
-        enc += ["-level:v", str(int(vinfo["level"]) / 10)]
+    if hevc:
+        enc += ["-x265-params", "log-level=error"]
+    else:                                   # keep the source's profile so the joins match
+        if vinfo.get("profile", "").lower() in ("baseline", "main", "high"):
+            enc += ["-profile:v", vinfo["profile"].lower()]
+        if str(vinfo.get("level", "")).isdigit() and int(vinfo["level"]) > 0:
+            enc += ["-level:v", str(int(vinfo["level"]) / 10)]
 
     total = sum(e - s for s, e in ranges) or 1.0
     done = 0.0                                   # seconds of kept video encoded so far
@@ -417,8 +549,8 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, crop_vf=None,
 
         if whole:                               # re-encoding everything, so the cut is
             log(f"    re-encoding {s:.1f} -> {e:.1f} ({e - s:.0f}s)"   # exact here too
-                + (" with crop" if crop_vf else "") + f", CRF {crf} ...")
-            video_encode(s, e - s, crop_vf)
+                f" as {'H.265' if hevc else 'H.264'}, CRF {crf}, preset {speed} ...")
+            video_encode(s, e - s, vf)
             done += e - s
             if progress:
                 progress(min(done / total, 1.0))
@@ -461,16 +593,10 @@ def process(src, outdir, opts, log=print, progress=None):
     is_ad = lambda title: bool(rx.search(title))
     chapters, duration = get_chapters(src)
     ads = [(s, e, t) for s, e, t in chapters if is_ad(t)]
-    if (not ads and not opts.skip_start and not opts.skip_end and not opts.crop_active
-            and not opts.reencode):
+    if not ads and not opts.skip_start and not opts.skip_end and not opts.transforms:
         log(f"{src.name}: no advertisement chapters, skipping")
         return "skipped", "no advertisement chapters"
     vinfo = probe_video(src)
-    crop_vf, crop_size = (crop_filter(opts, vinfo, log) if opts.crop_active else (None, None))
-    whole = opts.reencode or bool(crop_vf)       # the whole video is re-encoded
-    if whole and not opts.exact:
-        log("    note: the whole video is re-encoded, and its cuts are exact (keyframe cuts "
-            "are not used)")
 
     ranges = keep_ranges(chapters, is_ad, duration)
     content_end = chapters[-1][1] if chapters else duration   # chapters mark where content ends
@@ -490,17 +616,50 @@ def process(src, outdir, opts, log=print, progress=None):
         log(f"{src.name}: nothing left to keep, skipping")
         return "skipped", "nothing left to keep"
 
+    if opts.auto_crop:                  # look at the kept parts of the picture
+        if opts.crop_active:
+            log("    note: automatic crop replaces the crop sizes you gave")
+        found = detect_crop(src, vinfo, ranges)
+        opts = replace(opts, auto_crop=False, crop_left=found[0], crop_right=found[1],
+                       crop_top=found[2], crop_bottom=found[3])
+        log("    automatic crop: " + (f"left {found[0]}, right {found[1]}, top {found[2]}, "
+                                      f"bottom {found[3]}" if found != (0, 0, 0, 0)
+                                      else "no black borders found"))
+    filters, size = [], (int(vinfo["width"]), int(vinfo["height"]))
+    crop_vf = None
+    if opts.crop_active:
+        crop_vf, size = crop_filter(opts, vinfo, log)
+        filters.append(crop_vf)
+    if opts.max_height > 0:
+        if size[1] > opts.max_height:
+            filters.append(scale_filter(opts.max_height))
+        else:
+            log(f"    note: the picture is already {size[1]} high, not scaling to "
+                f"{opts.max_height}")
+    if len(filters) > (1 if crop_vf else 0):         # a scale filter was added
+        size = (round(size[0] * opts.max_height / size[1] / 2) * 2, opts.max_height)
+    vf = ",".join(filters) or None
+    whole = opts.reencode or opts.codec == "h265" or bool(vf)     # re-encode everything
+    if not ads and not opts.skip_start and not opts.skip_end and not whole:
+        log(f"{src.name}: nothing to do, skipping")
+        return "skipped", "nothing to do"
+    if whole and not opts.exact:
+        log("    note: the whole video is re-encoded, and its cuts are exact (keyframe cuts "
+            "are not used)")
+
     removed = content_end - sum(e - s for s, e in ranges)
     log(f"{src.name}: {len(ads)} ad chapter(s)"
         + (f", start cut at keyframe {lo:.3f}s" if opts.skip_start else "")
         + (f", end cut at keyframe {hi:.3f}s" if opts.skip_end else "")
         + f"; removing {removed:.1f}s, keeping {len(ranges)} segment(s)")
-    if crop_vf:
-        log(f"    crop: {vinfo['width']}x{vinfo['height']} -> {crop_size[0]}x{crop_size[1]} "
-            f"({crop_vf})")
+    if vf:
+        log(f"    picture: {vinfo['width']}x{vinfo['height']} -> "
+            f"{size[0]}x{size[1]}  ({vf})")
     if whole:
-        crf = opts.quality if opts.quality is not None else 18
-        log(f"    the whole video will be re-encoded (CRF {crf}), which takes a while")
+        crf = opts.quality if opts.quality is not None else default_crf(True, opts.codec)
+        log(f"    the whole video will be re-encoded as "
+            f"{'H.265' if opts.codec == 'h265' else 'H.264'} (CRF {crf}, preset "
+            f"{opts.preset or 'medium'}), which takes a while")
     if opts.dry_run:
         for s, e in ranges:
             first_is_key, k = head_info(src, s)
@@ -511,13 +670,14 @@ def process(src, outdir, opts, log=print, progress=None):
 
     outdir.mkdir(parents=True, exist_ok=True)
     suffix = (OUT_SUFFIXES[0] if ads else OUT_SUFFIXES[2] if crop_vf
-              else OUT_SUFFIXES[3] if opts.reencode else OUT_SUFFIXES[1])
+              else OUT_SUFFIXES[3] if whole else OUT_SUFFIXES[1])
     dst = unique_path(outdir / f"{src.stem}{suffix}.mp4")
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
             tmp = Path(tmpname)
             vsegs, asegs = build_tracks(src, ranges, tmp, opts.exact, vinfo, content_end,
-                                        log, crop_vf, progress, whole, opts.quality)
+                                        log, vf, progress, whole, opts.quality, opts.codec,
+                                        opts.preset)
             subs = build_subtitles(src, ranges, tmp, log) if opts.subtitles else []
             if opts.subtitles and not subs:
                 log("    note: no text subtitle track found")
@@ -534,6 +694,8 @@ def process(src, outdir, opts, log=print, progress=None):
                 maps += ["-map", f"{n}:a"]
                 n += 1
             sub_args = []
+            if opts.codec == "h265" and whole:
+                sub_args += ["-tag:v", "hvc1"]         # the tag Apple players and TVs expect
             for k, (srt, lang) in enumerate(subs):
                 inputs += ["-i", srt.name]
                 maps += ["-map", f"{n}:0"]
@@ -541,6 +703,14 @@ def process(src, outdir, opts, log=print, progress=None):
                 n += 1
             if subs:
                 sub_args = ["-c:s", "mov_text", *sub_args]
+            # the original's tags, and its chapters minus the ads, shifted to match
+            tags = get_tags(src)
+            chapters_out = retime_chapters(chapters, ranges, is_ad)
+            if tags or chapters_out:
+                write_ffmetadata(tmp / "meta.txt", tags, chapters_out)
+                inputs += ["-f", "ffmetadata", "-i", "meta.txt"]
+                maps += ["-map_metadata", str(n), "-map_chapters", str(n)]
+                n += 1
             run_ffmpeg(*inputs, *maps, "-output_ts_offset", f"{-BASE:.6f}", "-c", "copy",
                        *sub_args, "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart",
                        str(dst.resolve()), cwd=tmp)
@@ -613,6 +783,19 @@ def main():
                     help="x264 quality for everything that is re-encoded, 0-51: lower is "
                          "better and bigger (18 near-lossless, 23 x264's default). "
                          "Default: 18 for a whole video, 14 next to cuts")
+    ap.add_argument("--auto-crop", action="store_true",
+                    help="find black borders and crop them (re-encodes the whole video); "
+                         "with --dry-run it only reports what it found")
+    ap.add_argument("--max-height", type=nonneg_int, default=0, metavar="PX",
+                    help="scale the picture down to at most PX high (re-encodes the whole "
+                         "video; smaller pictures are left alone)")
+    ap.add_argument("--codec", choices=("h264", "h265"), default="h264",
+                    help="video codec when the whole video is re-encoded; h265 gives "
+                         "smaller files but fewer players can play it (default h264)")
+    ap.add_argument("--preset", choices=PRESETS, metavar="NAME",
+                    help="encoder speed: " + ", ".join(PRESETS) + ". Slower gives a "
+                         "smaller file at the same quality (default: medium for a whole "
+                         "video, slow next to cuts)")
     ap.add_argument("--keyframe-cuts", action="store_true",
                     help="never re-encode; cut ads on keyframes (a bit of ad may remain)")
     ap.add_argument("-p", "--pattern", default=DEFAULT_PATTERN,
@@ -631,10 +814,12 @@ def main():
                    pattern=args.pattern, dry_run=args.dry_run,
                    crop_left=args.crop_left, crop_right=args.crop_right,
                    crop_top=args.crop_top, crop_bottom=args.crop_bottom,
-                   reencode=args.reencode, quality=args.quality)
+                   reencode=args.reencode, quality=args.quality,
+                   preset=args.preset, codec=args.codec, max_height=args.max_height,
+                   auto_crop=args.auto_crop)
     try:
         re.compile(opts.pattern)
-        check_dependencies(opts.exact or opts.crop_active or opts.reencode)
+        check_dependencies(opts.exact or opts.transforms, hevc=opts.codec == "h265")
     except re.error as e:
         sys.exit(f"error: bad --pattern regex: {e}")
     except DependencyError as e:

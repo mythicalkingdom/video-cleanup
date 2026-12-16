@@ -9,7 +9,9 @@ import json
 import os
 import platform
 import queue
+import re
 import sys
+import tempfile
 import threading
 import tkinter as tk
 from dataclasses import replace
@@ -29,7 +31,7 @@ def default_settings_path():
 SETTINGS_FILE = default_settings_path()
 LEGACY_SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"     # from before the rename
 SIDES = ("left", "right", "top", "bottom")
-DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18",
+DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720",
             **{f"crop_{side}": "0" for side in SIDES}}
 FILETYPES = [("Video files", "*.mp4 *.m4v *.mov *.mkv"), ("All files", "*.*")]
 PENDING = ("Queued", "Cancelled")           # statuses (or prefixes) that Start will run
@@ -182,7 +184,7 @@ class App:
         self.root = root
         root.title("Video Cleanup")
         # fit small laptop screens (e.g. 1366x768) as well as big ones
-        height = min(950, max(560, root.winfo_screenheight() - 90))
+        height = min(1010, max(560, root.winfo_screenheight() - 90))
         root.geometry(f"920x{height}")
         root.minsize(780, min(720, height))
         root.configure(bg="white")
@@ -216,6 +218,11 @@ class App:
         self.v_reencode = tk.BooleanVar(value=False)
         self.v_quality_on = tk.BooleanVar(value=False)
         self.v_quality = tk.StringVar(value=self.settings["quality"])
+        self.v_codec = tk.StringVar(value=self.settings["codec"])
+        self.v_preset = tk.StringVar(value=self.settings["preset"])
+        self.v_scale_on = tk.BooleanVar(value=False)
+        self.v_maxh = tk.StringVar(value=self.settings["max_height"])
+        self.v_auto = tk.BooleanVar(value=False)
         self.v_crop_on = tk.BooleanVar(value=False)
         self.v_crop = {side: tk.StringVar(value=self.settings[f"crop_{side}"]) for side in SIDES}
         self.v_subs = tk.BooleanVar(value=False)
@@ -241,6 +248,14 @@ class App:
                      lightcolor=BORDER, darkcolor=BORDER, padding=4, foreground=TEXT)
         st.map("TEntry", fieldbackground=[("disabled", SURFACE)],
                foreground=[("disabled", "#999999")])
+        st.configure("TCombobox", fieldbackground="white", background="white",
+                     bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
+                     arrowcolor=PRIMARY, padding=4, foreground=TEXT)
+        st.map("TCombobox", fieldbackground=[("readonly", "white"), ("disabled", SURFACE)],
+               foreground=[("disabled", "#999999")], selectbackground=[("readonly", "white")],
+               selectforeground=[("readonly", TEXT)])
+        self.root.option_add("*TCombobox*Listbox.font", (ui, 11))
+        self.root.option_add("*TCombobox*Listbox.selectBackground", SELECT)
         st.configure("TCheckbutton", background="white", foreground=TEXT, font=(ui, 11))
         st.map("TCheckbutton", background=[("active", "white")],
                indicatorcolor=[("selected", PRIMARY), ("!selected", "white")],
@@ -324,19 +339,42 @@ class App:
             entry = ttk.Entry(crop, textvariable=self.v_crop[side], width=5, font=(self.ui, 11))
             entry.pack(side=tk.LEFT)
             self.crop_entries.append(entry)
-        tk.Label(crop, text="re-encodes the whole video (slow)", font=(self.ui, 10),
-                 fg=MUTED, bg="white").pack(side=tk.LEFT, padx=(12, 0))
+        self.cb_auto = ttk.Checkbutton(crop, text="Auto-detect", variable=self.v_auto)
+        self.cb_auto.pack(side=tk.LEFT, padx=(14, 8))
+        self.btn_preview = self.button(crop, "Preview…", self.open_preview, primary=False)
+        self.btn_preview.configure(padx=10, pady=2)
+        self.btn_preview.pack(side=tk.LEFT)
 
         enc = tk.Frame(opt, bg="white")
         enc.grid(row=5, column=0, columnspan=4, sticky="w", pady=2)
-        self.cb_reencode = ttk.Checkbutton(enc, text="Re-encode the whole video", variable=self.v_reencode)
-        self.cb_reencode.pack(side=tk.LEFT, padx=(0, 18))
-        self.cb_quality = ttk.Checkbutton(enc, text="Quality (CRF)", variable=self.v_quality_on)
+        self.cb_reencode = ttk.Checkbutton(enc, text="Re-encode the whole video",
+                                           variable=self.v_reencode)
+        self.cb_reencode.pack(side=tk.LEFT, padx=(0, 14))
+        self.cb_scale = ttk.Checkbutton(enc, text="Max height", variable=self.v_scale_on)
+        self.cb_scale.pack(side=tk.LEFT, padx=(0, 6))
+        self.scale_entry = ttk.Entry(enc, textvariable=self.v_maxh, width=6, font=(self.ui, 11))
+        self.scale_entry.pack(side=tk.LEFT)
+        tk.Label(enc, text="pixels. Crop, scale and H.265 all re-encode the whole video (slow)",
+                 font=(self.ui, 10), fg=MUTED, bg="white").pack(side=tk.LEFT, padx=(8, 0))
+
+        enc2 = tk.Frame(opt, bg="white")
+        enc2.grid(row=6, column=0, columnspan=4, sticky="w", pady=2)
+        tk.Label(enc2, text="Codec", font=(self.ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
+        self.codec_box = ttk.Combobox(enc2, textvariable=self.v_codec, state="readonly",
+                                      values=("H.264", "H.265"), width=7, font=(self.ui, 11))
+        self.codec_box.pack(side=tk.LEFT, padx=(6, 16))
+        tk.Label(enc2, text="Preset", font=(self.ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
+        self.preset_box = ttk.Combobox(enc2, textvariable=self.v_preset, state="readonly",
+                                       values=("default", *video_cleanup.PRESETS), width=10,
+                                       font=(self.ui, 11))
+        self.preset_box.pack(side=tk.LEFT, padx=(6, 16))
+        self.cb_quality = ttk.Checkbutton(enc2, text="Quality (CRF)", variable=self.v_quality_on)
         self.cb_quality.pack(side=tk.LEFT, padx=(0, 6))
-        self.quality_entry = ttk.Entry(enc, textvariable=self.v_quality, width=5, font=(self.ui, 11))
+        self.quality_entry = ttk.Entry(enc2, textvariable=self.v_quality, width=5,
+                                       font=(self.ui, 11))
         self.quality_entry.pack(side=tk.LEFT)
-        tk.Label(enc, text="0-51, lower = better, bigger (default 18)", font=(self.ui, 10), fg=MUTED,
-                 bg="white").pack(side=tk.LEFT, padx=(10, 0))
+        tk.Label(enc2, text="0-51, lower = better, bigger", font=(self.ui, 10), fg=MUTED,
+                 bg="white").pack(side=tk.LEFT, padx=(8, 0))
 
         # -- toolbar ----------------------------------------------------------
         bar = tk.Frame(main, bg="white")
@@ -419,7 +457,8 @@ class App:
         self.log.tag_configure("file", foreground=NAVY, font=(self.mono, 10))
         self.log.tag_configure("detail", foreground=MUTED)
 
-        for var in (self.v_start_on, self.v_end_on, self.v_crop_on, self.v_quality_on):
+        for var in (self.v_start_on, self.v_end_on, self.v_crop_on, self.v_quality_on,
+                    self.v_auto, self.v_scale_on):
             var.trace_add("write", lambda *_: self.sync_entries())
         self.sync_entries()
 
@@ -436,8 +475,10 @@ class App:
         self.start_entry.configure(state="normal" if self.v_start_on.get() else "disabled")
         self.end_entry.configure(state="normal" if self.v_end_on.get() else "disabled")
         self.quality_entry.configure(state="normal" if self.v_quality_on.get() else "disabled")
+        manual = self.v_crop_on.get() and not self.v_auto.get()
         for entry in self.crop_entries:
-            entry.configure(state="normal" if self.v_crop_on.get() else "disabled")
+            entry.configure(state="normal" if manual else "disabled")
+        self.scale_entry.configure(state="normal" if self.v_scale_on.get() else "disabled")
 
     def check_tools(self):
         try:
@@ -452,9 +493,16 @@ class App:
             messagebox.showwarning("Exact cuts unavailable", str(e))
             self.v_keyframe.set(True)
             self.cb_keyframe.configure(state="disabled")
-            self.cb_crop.configure(state="disabled")      # cropping needs the same encoder
-            self.cb_reencode.configure(state="disabled")
-            self.cb_quality.configure(state="disabled")
+            for w in (self.cb_crop, self.cb_auto, self.btn_preview, self.cb_reencode,
+                      self.cb_scale, self.cb_quality, self.codec_box, self.preset_box):
+                w.configure(state="disabled")             # re-encoding needs the same encoder
+            return
+        try:
+            video_cleanup.check_dependencies(exact=False, hevc=True)
+        except video_cleanup.DependencyError as e:
+            messagebox.showwarning("H.265 unavailable", str(e))
+            self.v_codec.set("H.264")
+            self.codec_box.configure(values=("H.264",), state="disabled")
 
     # ------------------------------------------------------------ settings / log
 
@@ -463,6 +511,9 @@ class App:
         self.settings["skip_start"] = self.v_start.get().strip() or DEFAULTS["skip_start"]
         self.settings["skip_end"] = self.v_end.get().strip() or DEFAULTS["skip_end"]
         self.settings["quality"] = self.v_quality.get().strip() or DEFAULTS["quality"]
+        self.settings["codec"] = self.v_codec.get()
+        self.settings["preset"] = self.v_preset.get()
+        self.settings["max_height"] = self.v_maxh.get().strip() or DEFAULTS["max_height"]
         for side in SIDES:
             self.settings[f"crop_{side}"] = self.v_crop[side].get().strip() or "0"
         try:
@@ -517,7 +568,7 @@ class App:
                 return None
             secs.append(value)
         crop = dict.fromkeys(SIDES, 0)
-        if self.v_crop_on.get():
+        if self.v_crop_on.get() and not self.v_auto.get():
             try:
                 for side in SIDES:
                     crop[side] = int(self.v_crop[side].get().strip() or "0")
@@ -539,9 +590,23 @@ class App:
                 messagebox.showerror("Invalid quality",
                                      "Quality (CRF) is a whole number from 0 to 51.")
                 return None
+        max_height = 0
+        if self.v_scale_on.get():
+            try:
+                max_height = int(self.v_maxh.get().strip())
+                if max_height < 16:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Invalid height",
+                                     "Max height is a whole number of pixels (16 or more).")
+                return None
+        preset = self.v_preset.get()
         return video_cleanup.Options(
             exact=not self.v_keyframe.get(), skip_start=secs[0], skip_end=secs[1],
             subtitles=self.v_subs.get(), reencode=self.v_reencode.get(), quality=quality,
+            preset=None if preset == "default" else preset,
+            codec="h265" if self.v_codec.get() == "H.265" else "h264",
+            max_height=max_height, auto_crop=self.v_auto.get(),
             **{f"crop_{side}": crop[side] for side in SIDES})
 
     @staticmethod
@@ -551,8 +616,16 @@ class App:
             parts.append(f"skip start {opts.skip_start:g}s")
         if opts.skip_end:
             parts.append(f"skip end {opts.skip_end:g}s")
-        if opts.reencode and not opts.crop_active:
+        if opts.reencode and not (opts.crop_active or opts.auto_crop):
             parts.append("re-encode all")
+        if opts.codec == "h265":
+            parts.append("H.265")
+        if opts.preset:
+            parts.append(f"preset {opts.preset}")
+        if opts.max_height:
+            parts.append(f"max height {opts.max_height}")
+        if opts.auto_crop:
+            parts.append("auto crop")
         if opts.quality is not None:
             parts.append(f"CRF {opts.quality}")
         if opts.crop_active:
@@ -586,6 +659,23 @@ class App:
         self.log_line(f"Added {added} file(s)" + (f" ({len(found) - added} already queued)"
                                                   if added < len(found) else ""))
         self.update_summary()
+
+    def open_preview(self):
+        """Crop preview: a frame of a video with the crop outlined; fills in the crop fields."""
+        sel = [i for i in self.tree.selection() if i in self.items]
+        item = self.items[sel[0]] if sel else next(iter(self.items.values()), None)
+        if item:
+            src = item["src"]
+        else:
+            chosen = filedialog.askopenfilename(parent=self.root, title="Choose a video to preview",
+                                                initialdir=self.initial_dir(), filetypes=FILETYPES)
+            if not chosen:
+                return
+            src = Path(chosen)
+        try:
+            CropPreview(self, src)
+        except video_cleanup.ProcessingError as e:
+            messagebox.showerror("Preview failed", str(e), parent=self.root)
 
     def on_select(self, _event=None):
         sel = self.tree.selection()
@@ -761,6 +851,154 @@ class App:
             self.stop()
             return
         self.root.destroy()
+
+
+class CropPreview:
+    """A window showing one frame of a video, with the crop drawn on it. Use the slider to
+    pick the frame, type pixel values (or press Detect), then Use these values."""
+
+    MAX_W = 760
+
+    def __init__(self, app, src):
+        self.app, self.src = app, Path(src)
+        self.vinfo, self.duration, self.ranges = video_cleanup.describe_video(self.src)
+        self.w0, self.h0 = int(self.vinfo["width"]), int(self.vinfo["height"])
+        self.tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.image = None
+        ui = app.ui
+        self.win = win = tk.Toplevel(app.root)
+        win.title("Crop preview")
+        win.configure(bg="white")
+        win.transient(app.root)
+        win.protocol("WM_DELETE_WINDOW", self.close)
+
+        tk.Label(win, text=f"{self.src.name}   ({self.w0}x{self.h0})", font=(ui, 11),
+                 fg=NAVY, bg="white").pack(anchor="w", padx=15, pady=(12, 6))
+        self.shown_w = min(self.MAX_W, self.w0)
+        self.scale = self.shown_w / self.w0
+        self.shown_h = round(self.h0 * self.scale)
+        self.canvas = tk.Canvas(win, width=self.shown_w, height=self.shown_h, bg="#222222",
+                                highlightthickness=1, highlightbackground=BORDER)
+        self.canvas.pack(padx=15)
+
+        row = tk.Frame(win, bg="white")
+        row.pack(fill=tk.X, padx=15, pady=(8, 0))
+        tk.Label(row, text="Frame at", font=(ui, 10), fg=MUTED, bg="white").pack(side=tk.LEFT)
+        self.v_time = tk.DoubleVar(value=self.duration / 2)
+        self.slider = ttk.Scale(row, from_=0, to=max(self.duration - 1, 0.1),
+                                variable=self.v_time, command=self.on_slide)
+        self.slider.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
+        self.slider.bind("<ButtonRelease-1>", lambda e: self.load_frame())
+        self.slider.bind("<KeyRelease>", lambda e: self.load_frame())
+        self.time_label = tk.Label(row, text="", font=(ui, 10), fg=MUTED, bg="white", width=9)
+        self.time_label.pack(side=tk.LEFT)
+
+        fields = tk.Frame(win, bg="white")
+        fields.pack(fill=tk.X, padx=15, pady=(10, 0))
+        self.vars = {}
+        for side in SIDES:
+            try:
+                start = int(app.v_crop[side].get()) if app.v_crop_on.get() else 0
+            except ValueError:
+                start = 0
+            self.vars[side] = tk.StringVar(value=str(start))
+            self.vars[side].trace_add("write", lambda *a: self.draw())
+            tk.Label(fields, text=side.capitalize(), font=(ui, 10), fg=MUTED,
+                     bg="white").pack(side=tk.LEFT, padx=(0, 3))
+            ttk.Entry(fields, textvariable=self.vars[side], width=6,
+                      font=(ui, 11)).pack(side=tk.LEFT, padx=(0, 12))
+        self.btn_detect = app.button(fields, "Detect borders", self.detect, primary=False)
+        self.btn_detect.pack(side=tk.LEFT)
+        self.result = tk.StringVar(value="Only black borders can be detected. For other margins, "
+                                   "type the pixels; the outline shows what is kept.")
+        tk.Label(win, textvariable=self.result, font=(ui, 10), fg=MUTED, bg="white",
+                 wraplength=self.shown_w, justify="left").pack(anchor="w", padx=15, pady=(8, 0))
+
+        buttons = tk.Frame(win, bg="white")
+        buttons.pack(fill=tk.X, padx=15, pady=12)
+        app.button(buttons, "Use these values", self.apply).pack(side=tk.RIGHT)
+        app.button(buttons, "Cancel", self.close, primary=False).pack(side=tk.RIGHT, padx=(0, 10))
+
+        win.update_idletasks()
+        win.grab_set()
+        self.load_frame()
+
+    # -- frame and outline
+    def on_slide(self, _value=None):
+        t = self.v_time.get()
+        self.time_label.configure(text=f"{int(t // 60)}:{t % 60:04.1f}")
+
+    def load_frame(self):
+        self.on_slide()
+        png = Path(self.tmpdir.name) / "frame.png"
+        try:
+            video_cleanup.extract_frame(self.src, self.v_time.get(), png, self.shown_w)
+            self.image = tk.PhotoImage(file=str(png))
+        except (video_cleanup.ProcessingError, tk.TclError) as e:
+            self.result.set(f"Could not read a frame: {e}")
+            return
+        self.draw()
+
+    def values(self):
+        try:
+            vals = [max(int(self.vars[side].get().strip() or "0"), 0) for side in SIDES]
+        except ValueError:
+            return None
+        return vals
+
+    def draw(self):
+        c = self.canvas
+        c.delete("all")
+        if self.image:
+            c.create_image(0, 0, image=self.image, anchor="nw")
+        vals = self.values()
+        if vals is None:
+            return
+        k = self.scale
+        l, r, t, b = (round(v * k) for v in vals)
+        W, H = self.shown_w, self.shown_h
+        for box in ((0, 0, l, H), (W - r, 0, W, H), (l, 0, W - r, t), (l, H - b, W - r, H)):
+            if box[2] > box[0] and box[3] > box[1]:
+                c.create_rectangle(*box, fill="black", stipple="gray50", outline="")
+        c.create_rectangle(l, t, max(W - r, l + 1), max(H - b, t + 1), outline="#ffd400",
+                           width=2, dash=(6, 3))
+
+    def detect(self):
+        self.win.configure(cursor="watch")
+        self.win.update_idletasks()
+        try:
+            found = video_cleanup.detect_crop(self.src, self.vinfo, self.ranges)
+        except video_cleanup.ProcessingError as e:
+            self.win.configure(cursor="")
+            messagebox.showerror("Detection failed", str(e), parent=self.win)
+            return
+        self.win.configure(cursor="")
+        for side, v in zip(SIDES, found):
+            self.vars[side].set(str(v))
+        self.result.set("No black borders found." if not any(found) else
+                        "Found black borders: left %d, right %d, top %d, bottom %d." % found)
+
+    def apply(self):
+        vals = self.values()
+        if vals is None:
+            messagebox.showerror("Invalid crop", "Enter whole numbers of pixels (0 or more).",
+                                 parent=self.win)
+            return
+        if vals[0] + vals[1] >= self.w0 - 16 or vals[2] + vals[3] >= self.h0 - 16:
+            messagebox.showerror("Invalid crop", "That crop leaves too little picture.",
+                                 parent=self.win)
+            return
+        for side, v in zip(SIDES, vals):
+            self.app.v_crop[side].set(str(v))
+        self.app.v_crop_on.set(any(vals))
+        self.app.v_auto.set(False)
+        self.app.sync_entries()
+        self.close()
+
+    def close(self):
+        self.win.grab_release()
+        self.win.destroy()
+        self.tmpdir.cleanup()
 
 
 def main():

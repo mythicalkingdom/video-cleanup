@@ -78,6 +78,45 @@ or bottom if the resulting size would be odd, because H.264 with 4:2:0 chroma ne
 dimensions; a note says so when this happens.
 Cropping re-encodes the whole video.
 .TP
+.B \-\-auto\-crop
+Find black borders and crop them (the whole video is re-encoded).
+The picture is sampled at seven points inside the kept parts, and only the borders that
+are black in all of them are cropped.
+Only black borders can be found.
+With
+.B \-\-dry\-run
+the result is only reported.
+.TP
+.BI \-\-max\-height " PX"
+Scale the picture down to at most
+.I PX
+pixels high, keeping its shape (the width is kept even).
+A picture that is already that small is left alone.
+Re-encodes the whole video; a crop is applied before the scaling.
+.TP
+.BR \-\-codec " " h264 | h265
+Codec for a whole-video re-encode; the default is
+.BR h264 .
+.B h265
+gives smaller files at a similar look (tagged hvc1), but encodes more slowly and fewer players
+can play it.
+It implies a whole-video re-encode.
+.TP
+.BI \-\-preset " NAME"
+Encoder speed:
+.BR ultrafast ,
+.BR superfast ,
+.BR veryfast ,
+.BR faster ,
+.BR fast ,
+.BR medium ,
+.BR slow ,
+.BR slower
+or
+.BR veryslow .
+Slower gives a smaller file at the same quality.
+The default is medium for a whole video and slow for the stretches next to cuts.
+.TP
 .B \-\-reencode
 Re-encode the whole video (libx264) instead of copying it.
 This is slow, but the cuts are exact and the quality is uniform.
@@ -87,8 +126,8 @@ Audio is still copied.
 .BI \-\-quality " CRF"
 x264 quality for everything that is re-encoded, from 0 to 51.
 Lower is better and bigger; each step of about 6 roughly halves or doubles the file size.
-Without this option a whole video is encoded at 18 (near-lossless) and the short
-stretches next to cuts at 14.
+Without this option a whole H.264 video is encoded at 18 (near-lossless), a whole H.265
+video at 22 (which looks about the same), and the short stretches next to cuts at 14.
 .TP
 .B \-\-keyframe\-cuts
 Never re-encode: cut on keyframes, so a little of an advertisement may remain.
@@ -145,6 +184,10 @@ Settings of the graphical program (not used by this command).
 .SH NOTES
 Advertisements are recognised by chapter titles, so a file without such chapters is
 skipped.
+.PP
+The chapters other than the advertisements (re-timed to the new video), the file's tags and
+the language of each audio track are kept.
+Cover art is not.
 .PP
 .B ffmpeg
 and
