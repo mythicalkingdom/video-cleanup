@@ -11,14 +11,35 @@ there is no quality loss except for a fraction of a second next to each cut.
 
 ## Requirements
 
-- Python 3.9 or newer (tested on 3.13). The GUI needs Tk (`python3-tk` on Debian/Ubuntu).
-- **FFmpeg**, which includes `ffprobe`, on your `PATH`, built with the `libx264` encoder
-  (most builds are).
+- Python 3.10 or newer (tested on 3.13). The GUI needs Tk (`python3-tk` on Debian/Ubuntu;
+  it is included with Python on Windows). Not needed if you use the Windows installer.
+- **FFmpeg**, which includes `ffprobe`, built with the `libx264` encoder (most builds are).
+  It must be on your `PATH`, or `ffmpeg` and `ffprobe` can sit in the same folder as the
+  program (or in an `ffmpeg` / `ffmpeg\bin` subfolder of it).
+  - Windows: `winget install Gyan.FFmpeg` (then restart the program)
   - Debian/Ubuntu: `sudo apt install ffmpeg`
   - macOS: `brew install ffmpeg`
-  - Windows: `winget install ffmpeg`
 
 If FFmpeg is missing, both programs tell you so and how to install it.
+
+## Windows
+
+Also supported on Windows 10/11. Download `VideoCleanup_setup.exe` (installer) or
+the standalone `VideoCleanup.exe` from the
+[Releases](https://github.com/mythicalkingdom/video-cleanup/releases) page. You still need
+FFmpeg (see above); the app tells you if it can't find it. Or run from source with
+`python video_cleanup_gui.py` / `python video_cleanup.py`.
+
+To build the executable and installer yourself (like mk_ssh):
+
+```
+pip install -r requirements.txt
+python build.py                 # -> dist\VideoCleanup.exe
+iscc video_cleanup.iss          # -> dist\installer\VideoCleanup_setup.exe (needs Inno Setup 6)
+```
+
+Pushing a tag such as `v1.0.0` builds both on GitHub Actions and attaches them to a
+release; the workflow can also be started by hand from the Actions tab.
 
 ## How it works
 
@@ -127,12 +148,13 @@ python3 video_cleanup_gui.py
    file** finishes the file in progress and cancels the rest.
 
 The window remembers the last input folder, the output folder and the start/end seconds
-in `~/.video_cleanup_gui.json`. The option checkboxes always start unchecked.
+in `~/.video_cleanup_gui.json` (on Windows: `%APPDATA%\\Video Cleanup\\settings.json`). The
+option checkboxes always start unchecked.
 Files in the list that failed or were cancelled run again on the next Start.
 
 The look (white panels, dark-red buttons, thin auto-hiding scrollbars) follows the
-mk_ssh project. To give the window an icon, put a PNG named `video_cleanup.png` next to
-`video_cleanup_gui.py`; it is used automatically if present.
+mk_ssh project. The window icon is `video_cleanup.png` next to `video_cleanup_gui.py`
+(`video_cleanup.ico` is used for the Windows executable).
 
 ## Limitations
 

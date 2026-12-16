@@ -21,7 +21,9 @@ Requires ffmpeg and ffprobe on PATH.
 The functions here are also used by video_cleanup_gui.py.
 """
 import argparse
+import functools
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -60,35 +62,71 @@ class Options:
 
 # ---------------------------------------------------------------- tools
 
+def _app_dirs():
+    """Folders where a bundled / side-by-side ffmpeg may live (besides PATH)."""
+    if getattr(sys, "frozen", False):
+        base = Path(sys.executable).resolve().parent
+        extra = [Path(sys._MEIPASS)] if hasattr(sys, "_MEIPASS") else []
+    else:
+        base, extra = Path(__file__).resolve().parent, []
+    return [*extra, base, base / "ffmpeg", base / "ffmpeg" / "bin"]
+
+
+@functools.lru_cache(maxsize=None)
+def find_tool(name):
+    """Path of ffmpeg/ffprobe: on PATH, else next to this program. None if not found."""
+    found = shutil.which(name)
+    if found:
+        return found
+    exe = name + (".exe" if os.name == "nt" else "")
+    for d in _app_dirs():
+        if (d / exe).is_file():
+            return str(d / exe)
+    return None
+
+
 def check_dependencies(exact=True):
     """Raise DependencyError with a helpful message if ffmpeg/ffprobe can't be used."""
-    missing = [t for t in ("ffmpeg", "ffprobe") if shutil.which(t) is None]
+    missing = [t for t in ("ffmpeg", "ffprobe") if find_tool(t) is None]
     if missing:
         raise DependencyError(
-            f"{' and '.join(missing)} not found on your PATH.\n"
-            "This program needs FFmpeg (it includes ffprobe). Install it, then try again:\n"
+            f"{' and '.join(missing)} not found.\n"
+            "This program needs FFmpeg (it includes ffprobe). Install it, then start this "
+            "program again:\n"
+            "  Windows:  winget install Gyan.FFmpeg   (or download from https://ffmpeg.org)\n"
             "  Debian/Ubuntu:  sudo apt install ffmpeg\n"
             "  macOS (Homebrew):  brew install ffmpeg\n"
-            "  Windows:  winget install ffmpeg   (or download from https://ffmpeg.org)")
+            "Or put ffmpeg and ffprobe in the same folder as this program.")
     if exact:
-        enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
-                             capture_output=True, text=True).stdout
+        try:
+            enc = _run(["ffmpeg", "-hide_banner", "-encoders"])
+        except ProcessingError:
+            enc = ""
         if "libx264" not in enc:
             raise DependencyError(
                 "Your ffmpeg was built without the libx264 encoder, which exact cuts need.\n"
                 "Install a full ffmpeg build, or use keyframe cuts (--keyframe-cuts).")
 
 
-def _run(cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
+# Windows: don't flash a console window for every ffmpeg/ffprobe call from the GUI
+_NO_WINDOW = ({"creationflags": subprocess.CREATE_NO_WINDOW}
+              if sys.platform == "win32" else {})
+
+
+def _run(cmd, cwd=None):
+    exe = find_tool(cmd[0]) or cmd[0]
+    # utf-8 explicitly: the Windows default code page can't decode ffprobe's output;
+    # stdin=DEVNULL: a windowed (no console) app has no valid stdin to hand down
+    r = subprocess.run([exe, *cmd[1:]], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", stdin=subprocess.DEVNULL, cwd=cwd, **_NO_WINDOW)
     if r.returncode:
         tail = r.stderr.strip()[-600:] or f"exit code {r.returncode}"
         raise ProcessingError(f"{cmd[0]} failed: {tail}")
     return r.stdout
 
 
-def run_ffmpeg(*args):
-    _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args])
+def run_ffmpeg(*args, cwd=None):
+    _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *args], cwd=cwd)
 
 
 # ---------------------------------------------------------------- probing
@@ -367,7 +405,7 @@ def process(src, outdir, opts, log=print):
     suffix = OUT_SUFFIXES[0] if ads else OUT_SUFFIXES[1]
     dst = unique_path(outdir / f"{src.stem}{suffix}.mp4")
     try:
-        with tempfile.TemporaryDirectory() as tmpname:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
             tmp = Path(tmpname)
             vsegs, asegs = build_tracks(src, ranges, tmp, opts.exact, probe_video(src),
                                         content_end, log)
@@ -377,16 +415,18 @@ def process(src, outdir, opts, log=print):
             # byte-wise TS concatenation keeps the timestamps assigned above; audio and
             # video are joined separately and then muxed, so each is cut exactly where
             # it should be
-            inputs = ["-copyts", "-i", "concat:" + "|".join(map(str, vsegs))]
+            # (run inside the temp folder with relative names, so the concat: URL has no
+            # drive letters or backslashes)
+            inputs = ["-copyts", "-i", "concat:" + "|".join(f.name for f in vsegs)]
             maps = ["-map", "0:v:0"]
             n = 1
             if asegs:
-                inputs += ["-copyts", "-i", "concat:" + "|".join(map(str, asegs))]
+                inputs += ["-copyts", "-i", "concat:" + "|".join(f.name for f in asegs)]
                 maps += ["-map", f"{n}:a"]
                 n += 1
             sub_args = []
             for k, (srt, lang) in enumerate(subs):
-                inputs += ["-i", str(srt)]
+                inputs += ["-i", srt.name]
                 maps += ["-map", f"{n}:0"]
                 sub_args += [f"-metadata:s:s:{k}", f"language={lang}"]
                 n += 1
@@ -394,7 +434,7 @@ def process(src, outdir, opts, log=print):
                 sub_args = ["-c:s", "mov_text", *sub_args]
             run_ffmpeg(*inputs, *maps, "-output_ts_offset", f"{-BASE:.6f}", "-c", "copy",
                        *sub_args, "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart",
-                       str(dst))
+                       str(dst.resolve()), cwd=tmp)
     except BaseException:
         dst.unlink(missing_ok=True)             # never leave a half-written file behind
         raise
@@ -444,6 +484,9 @@ def main():
     ap.add_argument("-p", "--pattern", default=DEFAULT_PATTERN,
                     help="regex (case-insensitive) matching ad chapter titles")
     ap.add_argument("-n", "--dry-run", action="store_true", help="show what would be kept")
+    for stream in (sys.stdout, sys.stderr):      # e.g. cp1252 Windows consoles
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     if len(sys.argv) == 1:
         ap.print_help()
         sys.exit(0)

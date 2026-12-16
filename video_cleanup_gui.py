@@ -19,7 +19,14 @@ from tkinter import font as tkfont
 
 import video_cleanup
 
-SETTINGS_FILE = Path.home() / ".video_cleanup_gui.json"
+def default_settings_path():
+    """%APPDATA%\\Video Cleanup\\settings.json on Windows, ~/.video_cleanup_gui.json elsewhere."""
+    if sys.platform == "win32":
+        return Path(os.environ.get("APPDATA") or Path.home()) / "Video Cleanup" / "settings.json"
+    return Path.home() / ".video_cleanup_gui.json"
+
+
+SETTINGS_FILE = default_settings_path()
 LEGACY_SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"     # from before the rename
 DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5"}
 FILETYPES = [("Video files", "*.mp4 *.m4v *.mov *.mkv"), ("All files", "*.*")]
@@ -172,8 +179,10 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("Video Cleanup")
-        root.geometry("920x860")
-        root.minsize(780, 720)
+        # fit small laptop screens (e.g. 1366x768) as well as big ones
+        height = min(860, max(560, root.winfo_screenheight() - 90))
+        root.geometry(f"920x{height}")
+        root.minsize(780, min(720, height))
         root.configure(bg="white")
         icon = get_resource_path("video_cleanup.png")       # optional: drop a PNG here
         if os.path.exists(icon):
@@ -416,6 +425,7 @@ class App:
         self.settings["skip_start"] = self.v_start.get().strip() or DEFAULTS["skip_start"]
         self.settings["skip_end"] = self.v_end.get().strip() or DEFAULTS["skip_end"]
         try:
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
             SETTINGS_FILE.write_text(json.dumps(self.settings, indent=2))
         except OSError:
             pass

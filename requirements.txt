@@ -1,0 +1,6 @@
+# Core dependencies
+# Note: the app itself uses only the Python Standard Library (tkinter included) and
+# needs FFmpeg (ffmpeg + ffprobe) installed separately.
+# The following is required only for building the Windows executable.
+
+pyinstaller==6.11.0
