@@ -89,6 +89,7 @@ class Options:
     codec: str = "h264"           # "h265" re-encodes the whole video as HEVC
     max_height: int = 0           # scale the whole video down to at most this height (0 = off)
     auto_crop: bool = False       # find the unchanging borders and crop them (re-encodes everything)
+    hardware: str = "off"         # whole-video re-encodes: "off", "auto" or "nvenc"
     output_name: str = ""         # name for the output file (without .mp4); "" = automatic
     deinterlace: str = "auto"     # DVD only: "auto" (frames flagged interlaced), "always", "off"
     dvd_audio: int = 0            # DVD only: 0 = all audio tracks, k = only track k (1-based)
@@ -238,12 +239,72 @@ def default_crf(whole, codec):
     return 22 if codec == "h265" else 18
 
 
-def encoder_args(vinfo, whole, quality, codec, preset, keep_profile=False):
+HARDWARE = ("off", "auto", "nvenc")
+# NVENC's presets p1 (fastest) to p7 (best) for our preset names
+NVENC_PRESETS = {"ultrafast": "p1", "superfast": "p1", "veryfast": "p2", "faster": "p3",
+                 "fast": "p4", "medium": "p5", "slow": "p6", "slower": "p7", "veryslow": "p7"}
+# NVENC's -cq is not x264's CRF: measured on live-action footage, these offsets give about
+# the same size and SSIM as the CPU encoder (H.264: x264 CRF 18 = cq 22; H.265: x265 CRF 22
+# = cq 30)
+NVENC_CQ_OFFSET = {"h264": 4, "h265": 8}
+
+
+@functools.lru_cache(maxsize=None)
+def hardware_encoders():
+    """The hardware encoders that really work on this computer, as a frozenset of names
+    such as "h264_nvenc". Each is tried on a tiny test picture, because ffmpeg lists
+    encoders the machine has no hardware for."""
+    try:
+        listed = _run(["ffmpeg", "-hide_banner", "-encoders"], timeout=20)
+    except (ProcessingError, subprocess.TimeoutExpired):
+        return frozenset()
+    working = set()
+    for name in ("h264_nvenc", "hevc_nvenc"):
+        if name not in listed:
+            continue
+        try:
+            _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi",
+                  "-i", "color=black:s=320x240:r=10:d=0.5", "-c:v", name, "-f", "null", "-"],
+                 timeout=30)
+            working.add(name)
+        except (ProcessingError, subprocess.TimeoutExpired):
+            pass
+    return frozenset(working)
+
+
+def pick_hardware(mode, codec, pix_fmt, log=None):
+    """"nvenc" if the hardware encoder should be used for this re-encode, else "". `auto`
+    uses it when it works; `nvenc` says so in the log when it can't be used."""
+    if mode not in ("auto", "nvenc"):
+        return ""
+    name = f"{'hevc' if codec == 'h265' else 'h264'}_nvenc"
+    why = None
+    if name not in hardware_encoders():
+        why = "no working NVIDIA encoder was found"
+    elif pix_fmt not in ("yuv420p", "yuvj420p"):
+        why = f"it does not handle {pix_fmt} pictures"
+    if why:
+        if mode == "nvenc" and log:
+            log(f"    note: hardware encoding is not used: {why}; using the CPU encoder")
+        return ""
+    return "nvenc"
+
+
+def encoder_args(vinfo, whole, quality, codec, preset, keep_profile=False, hw=""):
     """(ffmpeg encoder options, crf, preset). keep_profile copies the source's H.264 profile
-    and level, so re-encoded stretches join copied ones."""
+    and level, so re-encoded stretches join copied ones. hw="nvenc" uses NVIDIA's encoder
+    (only for whole videos): the CRF is translated to its -cq and the preset to p1-p7."""
     crf = quality if quality is not None else default_crf(whole, codec)
     speed = preset or ("medium" if whole else "slow")
     hevc = codec == "h265"
+    if hw == "nvenc" and whole:
+        cq = min(51, max(0, crf + NVENC_CQ_OFFSET[codec]))
+        enc = ["-c:v", "hevc_nvenc" if hevc else "h264_nvenc",
+               "-preset", NVENC_PRESETS.get(speed, "p5"), "-tune", "hq", "-rc", "vbr",
+               "-cq", str(cq), "-b:v", "0", "-pix_fmt", "yuv420p"]
+        if not hevc:
+            enc += ["-profile:v", "high"]
+        return enc, crf, speed
     enc = ["-c:v", "libx265" if hevc else "libx264", "-preset", speed, "-crf", str(crf),
            "-pix_fmt", vinfo.get("pix_fmt", "yuv420p")]
     if hevc:
@@ -621,7 +682,8 @@ def build_subtitles(src, ranges, tmp, log):
 # ---------------------------------------------------------------- cutting
 
 def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
-                 progress=None, whole=False, quality=None, codec="h264", preset=None):
+                 progress=None, whole=False, quality=None, codec="h264", preset=None,
+                 hw=""):
     """Cut the kept ranges into a video track and an audio track (lists of MPEG-TS
     pieces whose timestamps are the originals minus the ad time removed before them).
     With whole=True (or a vf filter chain, such as crop/scale) every kept range is
@@ -638,7 +700,8 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
         exact = False
 
     vsegs, asegs = [], []
-    a_cut_args, _ = audio_args(audio_streams(src), log)    # (logs the conversions once)
+    a_streams = audio_streams(src)
+    a_cut_args, _ = audio_args(a_streams, log)             # (logs the conversions once)
     removed = 0.0     # ad time removed before the current range
 
     def common(start, length):
@@ -658,7 +721,8 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
 
     # short stretches next to cuts: slow preset, very high quality (they are tiny);
     # a whole video: medium preset, CRF 18 (visually near-lossless, much faster)
-    enc, crf, speed = encoder_args(vinfo, whole, quality, codec, preset, keep_profile=True)
+    enc, crf, speed = encoder_args(vinfo, whole, quality, codec, preset, keep_profile=True,
+                                   hw=hw)
     enc += ["-fps_mode", "passthrough"]
     hevc = codec == "h265"
 
@@ -683,6 +747,8 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
         vsegs.append(f)
 
     def audio_copy(s, e):
+        if not a_streams:                       # a video without sound has no audio pieces
+            return
         f = tmp / f"a{len(asegs):03d}.ts"
         run_ffmpeg(*common(s, e - s), "-i", str(src), "-map", "0:a?", "-vn",
                    "-c:a", "copy", *a_cut_args, *stamps(), str(f))
@@ -696,7 +762,8 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
 
         if whole:                               # re-encoding everything, so the cut is
             log(f"    re-encoding {s:.1f} -> {e:.1f} ({e - s:.0f}s)"   # exact here too
-                f" as {'H.265' if hevc else 'H.264'}, CRF {crf}, preset {speed} ...")
+                f" as {'H.265' if hevc else 'H.264'}, CRF {crf}, preset {speed}"
+                f"{' (NVIDIA NVENC)' if hw and whole else ''} ...")
             video_encode(s, e - s, vf)
             done += e - s
             if progress:
@@ -791,6 +858,7 @@ def process(src, outdir, opts, log=print, progress=None):
         size = (round(size[0] * opts.max_height / size[1] / 2) * 2, opts.max_height)
     vf = ",".join(filters) or None
     whole = opts.reencode or opts.codec == "h265" or bool(vf)     # re-encode everything
+    hw = ""                                                       # NVENC, when used
     if not ads and not opts.skip_start and not opts.skip_end and not whole:
         log(f"{src.name}: nothing to do, skipping")
         return "skipped", "nothing to do"
@@ -812,9 +880,11 @@ def process(src, outdir, opts, log=print, progress=None):
             f"{size[0]}x{size[1]}  ({vf})")
     if whole:
         crf = opts.quality if opts.quality is not None else default_crf(True, opts.codec)
+        hw = pick_hardware(opts.hardware, opts.codec, vinfo.get("pix_fmt", "yuv420p"), log)
         log(f"    the whole video will be re-encoded as "
             f"{'H.265' if opts.codec == 'h265' else 'H.264'} (CRF {crf}, preset "
-            f"{opts.preset or 'medium'}), which takes a while")
+            f"{opts.preset or 'medium'}{', NVIDIA NVENC' if hw else ''})"
+            + ("" if hw else ", which takes a while"))
     if opts.dry_run:
         for s, e in ranges:
             first_is_key, k = head_info(src, s)
@@ -833,9 +903,20 @@ def process(src, outdir, opts, log=print, progress=None):
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
             tmp = Path(tmpname)
-            vsegs, asegs = build_tracks(src, ranges, tmp, opts.exact, vinfo, content_end,
-                                        log, vf, progress, whole, opts.quality, opts.codec,
-                                        opts.preset)
+            try:
+                vsegs, asegs = build_tracks(src, ranges, tmp, opts.exact, vinfo, content_end,
+                                            log, vf, progress, whole, opts.quality,
+                                            opts.codec, opts.preset, hw)
+            except ProcessingError as e:
+                if not hw:
+                    raise
+                log(f"    note: hardware encoding failed ({str(e).splitlines()[-1][:120]}); "
+                    "trying again with the CPU encoder")
+                for old in tmp.glob("*.ts"):
+                    old.unlink(missing_ok=True)
+                vsegs, asegs = build_tracks(src, ranges, tmp, opts.exact, vinfo, content_end,
+                                            log, vf, progress, whole, opts.quality,
+                                            opts.codec, opts.preset, "")
             subs = build_subtitles(src, ranges, tmp, log) if opts.subtitles else []
             if opts.subtitles and not subs:
                 log("    note: no text subtitle track found")
@@ -1155,15 +1236,17 @@ def process_dvd(source, title, outdir, opts, log=print, progress=None):
     amap = (["-map", "0:a"] if not opts.dvd_audio else
             ["-map", f"0:a:{opts.dvd_audio - 1}"]) if audio else []
 
-    enc, crf, speed = encoder_args(vinfo, True, opts.quality, opts.codec, opts.preset)
+    hw = pick_hardware(opts.hardware, opts.codec, "yuv420p", log)
+    enc, crf, speed = encoder_args(vinfo, True, opts.quality, opts.codec, opts.preset, hw=hw)
     hevc = opts.codec == "h265"
-    if stills and not hevc:
+    if stills and not hevc and not hw:
         enc += ["-tune", "stillimage"]
     if hevc:
         enc += ["-tag:v", "hvc1"]
     log(f"    picture: {v['width']}x{v['height']} -> {size[0]}x{size[1]}"
         + (f"  ({','.join(filters)})" if filters else "")
-        + f", {'H.265' if hevc else 'H.264'} CRF {crf}, preset {speed}, {v['fps_text']} fps")
+        + f", {'H.265' if hevc else 'H.264'} CRF {crf}, preset {speed}"
+        + (", NVIDIA NVENC" if hw else "") + f", {v['fps_text']} fps")
     if opts.dry_run:
         return "planned", None
 
@@ -1178,13 +1261,27 @@ def process_dvd(source, title, outdir, opts, log=print, progress=None):
             write_ffmetadata(meta, {"title": f"{name} - title {title}"},
                              [(a, b, f"Chapter {i}")
                               for i, (a, b) in enumerate(info["chapters"], 1)])
-            args = [*in_args, "-i", str(source), "-f", "ffmetadata", "-i", str(meta),
-                    "-map", "0:v:0", *amap, "-map_metadata", "1", "-map_chapters", "1",
-                    *(["-vf", ",".join(filters)] if filters else []), *enc,
-                    "-fps_mode", "cfr", "-r", v["fps_text"],
-                    "-c:a", "copy", *a_args, "-movflags", "+faststart", str(dst)]
-            run_ffmpeg_progress(*args, on_time=(lambda t: progress(min(t / dur, 1.0)))
-                                if progress else None)
+            def convert(encoder):
+                args = [*in_args, "-i", str(source), "-f", "ffmetadata", "-i", str(meta),
+                        "-map", "0:v:0", *amap, "-map_metadata", "1", "-map_chapters", "1",
+                        *(["-vf", ",".join(filters)] if filters else []), *encoder,
+                        "-fps_mode", "cfr", "-r", v["fps_text"],
+                        "-c:a", "copy", *a_args, "-movflags", "+faststart", str(dst)]
+                run_ffmpeg_progress(*args, on_time=(lambda t: progress(min(t / dur, 1.0)))
+                                    if progress else None)
+            try:
+                convert(enc)
+            except ProcessingError as e:
+                if not hw:
+                    raise
+                log(f"    note: hardware encoding failed ({str(e).splitlines()[-1][:120]}); "
+                    "trying again with the CPU encoder")
+                cpu, _, _ = encoder_args(vinfo, True, opts.quality, opts.codec, opts.preset)
+                if stills and not hevc:
+                    cpu += ["-tune", "stillimage"]
+                if hevc:
+                    cpu += ["-tag:v", "hvc1"]
+                convert(cpu)
     except BaseException:
         dst.unlink(missing_ok=True)
         raise
@@ -1284,6 +1381,11 @@ def main():
                     help="encoder speed: " + ", ".join(PRESETS) + ". Slower gives a "
                          "smaller file at the same quality (default: medium for a whole "
                          "video, slow next to cuts)")
+    ap.add_argument("--hardware", choices=HARDWARE, default="off", metavar="MODE",
+                    help="use the graphics card for whole-video re-encodes (much faster): "
+                         "off (default), auto (use it if it works) or nvenc (NVIDIA; says so "
+                         "in the log when it can't). Files are a bit larger than the CPU "
+                         "encoder's at the same quality. Cuts next to ads always use the CPU")
     ap.add_argument("--list-titles", action="store_true",
                     help="DVD: list the titles on the disc and stop")
     ap.add_argument("--title", default="auto", metavar="N",
@@ -1321,7 +1423,8 @@ def main():
                    reencode=args.reencode, quality=args.quality,
                    preset=args.preset, codec=args.codec, max_height=args.max_height,
                    auto_crop=args.auto_crop, deinterlace=args.deinterlace,
-                   dvd_audio=args.audio_track, output_name=args.output_name)
+                   dvd_audio=args.audio_track, output_name=args.output_name,
+                   hardware=args.hardware)
     try:
         clean_output_name(args.output_name)
     except ValueError as e:

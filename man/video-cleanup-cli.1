@@ -117,6 +117,19 @@ gives smaller files at a similar look (tagged hvc1), but encodes more slowly and
 can play it.
 It implies a whole-video re-encode.
 .TP
+.BI \-\-hardware " MODE"
+Re-encode a whole video on the graphics card.
+.B off
+(the default) uses the CPU,
+.B auto
+uses an NVIDIA card (NVENC) when it works, and
+.B nvenc
+does too but says so in the log when it can't.
+It is several times faster; the quality setting is translated to the card's scale so that
+the result looks about the same, though the file is a little larger.
+Only whole-video re-encodes (and DVD titles) use it; the stretches next to cuts always use the CPU.
+If the card fails the CPU encoder takes over.
+.TP
 .BI \-\-preset " NAME"
 Encoder speed:
 .BR ultrafast ,

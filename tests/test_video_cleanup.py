@@ -669,6 +669,96 @@ class DvdHelpers(unittest.TestCase):
         self.assertTrue(any("slideshow" in x for x in lines))
 
 
+class HardwareEncoding(unittest.TestCase):
+    """The graphics card's encoder: choice logic everywhere, real encodes where one exists."""
+
+    def test_off_never_uses_it(self):
+        self.assertEqual(vc.pick_hardware("off", "h264", "yuv420p"), "")
+
+    def test_choice_depends_on_what_works(self):
+        real = vc.hardware_encoders
+        self.addCleanup(setattr, vc, "hardware_encoders", real)
+        notes = []
+        vc.hardware_encoders = lambda: frozenset({"h264_nvenc"})
+        self.assertEqual(vc.pick_hardware("auto", "h264", "yuv420p"), "nvenc")
+        self.assertEqual(vc.pick_hardware("auto", "h265", "yuv420p", notes.append), "",
+                         "no HEVC encoder here")
+        self.assertEqual(notes, [], "auto stays quiet when it falls back")
+        self.assertEqual(vc.pick_hardware("nvenc", "h265", "yuv420p", notes.append), "")
+        self.assertIn("no working NVIDIA encoder", notes[0])
+        notes.clear()
+        self.assertEqual(vc.pick_hardware("nvenc", "h264", "yuv420p10le", notes.append), "")
+        self.assertIn("yuv420p10le", notes[0])
+
+    def test_quality_and_preset_are_translated(self):
+        enc, crf, _ = vc.encoder_args({"pix_fmt": "yuv420p"}, True, None, "h264", "slow", hw="nvenc")
+        self.assertEqual((enc[enc.index("-c:v") + 1], crf), ("h264_nvenc", 18))
+        self.assertEqual(enc[enc.index("-cq") + 1], "22")
+        self.assertEqual(enc[enc.index("-preset") + 1], "p6")
+        enc, _, _ = vc.encoder_args({}, True, 22, "h265", None, hw="nvenc")
+        self.assertEqual((enc[enc.index("-c:v") + 1], enc[enc.index("-cq") + 1]),
+                         ("hevc_nvenc", "30"))
+        enc, _, _ = vc.encoder_args({}, True, 50, "h264", None, hw="nvenc")
+        self.assertEqual(enc[enc.index("-cq") + 1], "51", "capped at the encoder's maximum")
+
+    def test_cuts_next_to_ads_never_use_it(self):
+        enc, _, _ = vc.encoder_args({"pix_fmt": "yuv420p"}, False, None, "h264", None,
+                                    keep_profile=True, hw="nvenc")
+        self.assertEqual(enc[enc.index("-c:v") + 1], "libx264")
+
+    def test_option_on_the_command_line(self):
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "video_cleanup.py"),
+                            str(WORK / "base.mp4"), "--hardware", "bogus"],
+                           capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--hardware", r.stderr)
+
+    def test_real_encode_matches_the_cpu_result(self):
+        if "h264_nvenc" not in vc.hardware_encoders():
+            self.skipTest("no working NVIDIA encoder")
+        out = WORK / "hw-out"
+        _, cpu, _ = run(WORK / "base.mp4", vc.Options(reencode=True, output_name="cpu"), out)
+        kind, gpu, log = run(WORK / "base.mp4", vc.Options(
+            reencode=True, hardware="auto", output_name="gpu"), out)
+        self.assertEqual(kind, "done")
+        self.assertIn("NVIDIA NVENC", log)
+        self.assertEqual(codecs(gpu), codecs(cpu))
+        self.assertAlmostEqual(duration(gpu), duration(cpu), delta=0.05)
+        self.assertEqual(len(frame_times(gpu)), len(frame_times(cpu)))
+        # same pictures: the cut ad is source frames 300-479
+        for n in (10, 400, 900):
+            self.assertGreater(psnr_frames(gpu, n, cpu, n), 35)
+
+    def test_a_failing_encoder_falls_back_to_the_cpu(self):
+        real = vc.hardware_encoders
+        self.addCleanup(setattr, vc, "hardware_encoders", real)
+        vc.hardware_encoders = lambda: frozenset({"h264_nvenc"})
+        self.addCleanup(vc.NVENC_PRESETS.update, vc.NVENC_PRESETS.copy())
+        vc.NVENC_PRESETS["medium"] = "no-such-preset"       # makes the encoder refuse to start
+        kind, out, log = run(WORK / "base.mp4", vc.Options(
+            reencode=True, hardware="auto", output_name="fallback"), WORK / "hw-out")
+        self.assertEqual(kind, "done")
+        self.assertIn("trying again with the CPU encoder", log)
+        self.assertEqual(len(frame_times(out)), FRAMES)
+
+
+def picture_sound(path):
+    """The video and audio streams only (chapters show up as a data track)."""
+    return [c for c in codecs(path) if c[0] in ("video", "audio")]
+
+
+class VideoWithoutSound(unittest.TestCase):
+    def test_cut_and_reencode(self):
+        silent = WORK / "silent.mp4"
+        ff("-i", str(WORK / "base.mp4"), "-map", "0:v", "-c", "copy", str(silent))
+        kind, out, _ = run(silent, vc.Options(skip_start=3, output_name="silent-cut"),
+                           WORK / "silent-out")
+        self.assertEqual((kind, picture_sound(out)), ("done", [("video", "h264")]))
+        kind, out, _ = run(silent, vc.Options(reencode=True, skip_end=3,
+                                              output_name="silent-all"), WORK / "silent-out")
+        self.assertEqual((kind, picture_sound(out)), ("done", [("video", "h264")]))
+
+
 class JobDialogs(unittest.TestCase):
     """The window: click a waiting row, change its options and output name."""
 
@@ -793,6 +883,31 @@ class JobDialogs(unittest.TestCase):
         self.assertEqual((o.dvd_audio, o.deinterlace, o.max_height, o.output_name),
                          (0, "always", 240, "Chosen"))
         self.assertIn("max height 240", self.app.tree.set(iid, "options"))
+
+    def test_graphics_card_choice_is_kept_per_job_and_described(self):
+        self.app.hardware_found(True)
+        dlg = self.click(self.a)
+        dlg.panel.v_hw.set(True)
+        dlg.panel.v_reencode.set(True)
+        dlg.save()
+        self.assertEqual(self.app.items[self.a]["opts"].hardware, "auto")
+        self.assertIn("graphics card", self.app.tree.set(self.a, "options"))
+        self.assertEqual(self.app.items[self.b]["opts"].hardware, "off")
+        self.assertTrue(self.click(self.a).panel.v_hw.get(), "the dialog shows it again")
+
+    def test_no_graphics_card_disables_the_box(self):
+        self.app.hardware_found(False)
+        dlg = self.click(self.a)
+        self.assertEqual(str(dlg.panel.cb_hw.cget("state")), "disabled")
+        self.assertFalse(dlg.panel.v_hw.get())
+
+    def test_unticked_settings_stay_unticked_after_a_restart(self):
+        self.app.v_chime.set(False)
+        self.app.panel.v_hw.set(False)
+        self.app.save_settings()
+        saved = self.g.load_settings()
+        self.assertIs(saved["chime"], False)
+        self.assertIs(saved["hardware"], False)
 
     def test_changes_survive_a_restart(self):
         dlg = self.click(self.a)

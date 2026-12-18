@@ -69,6 +69,12 @@ Scale the picture down to at most that many pixels high.
 H.264 or H.265 for a whole-video re-encode (H.265 re-encodes the whole video), and the
 encoder speed.
 .TP
+.B Use the graphics card
+Re-encode on an NVIDIA graphics card (NVENC) when a whole video is re-encoded: much faster,
+slightly larger files.
+Greyed out when no usable encoder is found.
+The stretches next to cuts always use the CPU.
+.TP
 .B Quality (CRF)
 x264 quality from 0 to 51; lower is better and bigger.
 The default is 18 for a whole H.264 video, 22 for H.265, and 14 next to cuts.

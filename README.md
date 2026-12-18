@@ -123,6 +123,7 @@ skipped.
 | `--auto-crop` | Find the borders that never change (black bars, or static margins such as the page around a screen capture) and crop them. Re-encodes the whole video. With `--dry-run` it only reports what it found. |
 | `--max-height PX` | Scale the picture down to at most PX high (never up), keeping its shape. Re-encodes the whole video. |
 | `--codec h264\|h265` | Codec for a whole-video re-encode (default `h264`). `h265` gives smaller files but fewer players can play it, and it implies a whole-video re-encode. |
+| `--hardware off\|auto\|nvenc` | Re-encode a whole video on the graphics card (default `off`). `auto` uses it when it works, `nvenc` says so in the log when it can't. See the notes below. |
 | `--preset NAME` | Encoder speed, `ultrafast` to `veryslow`. Slower gives a smaller file at the same quality. Default `medium` for a whole video, `slow` next to cuts. |
 | `--list-titles` | DVD: list the titles on the disc (length, chapters, picture, audio) and stop. |
 | `--title N` | DVD: the title to convert: a number, a list such as `1,3,5`, `all` (every title of two minutes or more) or `auto` (the longest; default). |
@@ -167,6 +168,17 @@ error and leaves no partial output behind; the rest of the batch still runs.
 - The default quality is CRF 18 for H.264 and 22 for H.265 (x265's numbers run higher for
   the same look). `--quality` overrides it.
 - `--preset` trades time for size: `fast` is quicker, `slow` or `slower` gives smaller files.
+- `--hardware auto` encodes whole videos on an NVIDIA graphics card (NVENC), H.264 or H.265.
+  It is several times faster than the CPU encoder (about 2.5 times on a 3060 for 720p H.264 in
+  a measured run, where the CPU encoder was already using every core; more for H.265, which is
+  much slower on the CPU). `--quality` and `--preset` still apply: the quality is translated
+  to the card's own scale (the CRF plus 4 for H.264, plus 8 for H.265) so that size and
+  sharpness match the CPU encoder's closely, and the preset maps to its p1-p7 speeds. The
+  file is not identical, and the card's encoder is a little less efficient at very low
+  bitrates. It is used only where a whole video is re-encoded (also DVD titles); the short
+  stretches next to a cut always use the CPU encoder so they match the copied parts. Only
+  8-bit 4:2:0 pictures are supported. If the card can't be used, the CPU encoder takes over
+  and the log says so. Intel and AMD encoders are not supported yet.
 - `--max-height 720` shrinks a 1080p video to 720p (width follows, kept even). A picture
   that is already that small or smaller is left alone, and then nothing is re-encoded.
 - Crop and scaling combine: the crop is applied first, then the scaling.

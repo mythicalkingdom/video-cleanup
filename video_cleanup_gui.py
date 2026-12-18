@@ -39,7 +39,7 @@ BATCH_FILE = (SETTINGS_FILE.with_name("batch.json") if sys.platform == "win32"
               else Path.home() / ".video_cleanup_batch.json")
 LEGACY_SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"     # from before the rename
 SIDES = ("left", "right", "top", "bottom")
-DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720", "chime": False, "quit_after": False,
+DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720", "chime": False, "quit_after": False, "hardware": False,
             **{f"crop_{side}": "0" for side in SIDES}}
 FILETYPES = [("Video files", "*.mp4 *.m4v *.mov *.mkv"), ("All files", "*.*")]
 PENDING = ("Queued", "Cancelled")           # statuses (or prefixes) that Start will run
@@ -76,7 +76,8 @@ def load_settings():
     path = SETTINGS_FILE if SETTINGS_FILE.exists() else LEGACY_SETTINGS_FILE
     try:
         data = json.loads(path.read_text())
-        return {**DEFAULTS, **{k: str(v) for k, v in data.items() if k in DEFAULTS}}
+        return {**DEFAULTS, **{k: bool(v) if isinstance(DEFAULTS[k], bool) else str(v)
+                               for k, v in data.items() if k in DEFAULTS}}
     except (OSError, ValueError):
         return dict(DEFAULTS)
 
@@ -260,6 +261,7 @@ class OptionsPanel:
         self.v_crop = {side: tk.StringVar(value=d[f"crop_{side}"]) for side in SIDES}
         self.v_subs = tk.BooleanVar(value=False)
         self.v_recursive = tk.BooleanVar(value=False)
+        self.v_hw = tk.BooleanVar(value=bool(d.get("hardware", False)))
         self.v_deint = tk.StringVar(value="Auto")
         self.v_audio = tk.StringVar(value="All tracks")
         self.cb_keyframe = self.cb_reencode = self.btn_preview = None
@@ -335,9 +337,17 @@ class OptionsPanel:
         self.quality_entry.pack(side=tk.LEFT)
         tk.Label(enc2, text="0-51, lower = better, bigger", font=(ui, 10), fg=MUTED,
                  bg="white").pack(side=tk.LEFT, padx=(8, 0))
+        hwrow = tk.Frame(opt, bg="white")
+        hwrow.grid(row=row + 3, column=0, columnspan=4, sticky="w", pady=2)
+        self.cb_hw = ttk.Checkbutton(hwrow, text="Use the graphics card (NVIDIA) to re-encode",
+                                     variable=self.v_hw)
+        self.cb_hw.pack(side=tk.LEFT, padx=(0, 8))
+        self.hw_note = tk.Label(hwrow, text="much faster, slightly larger files; cuts next to "
+                                "ads still use the CPU", font=(ui, 10), fg=MUTED, bg="white")
+        self.hw_note.pack(side=tk.LEFT)
         if dvd:
             disc = tk.Frame(opt, bg="white")
-            disc.grid(row=row + 3, column=0, columnspan=4, sticky="w", pady=2)
+            disc.grid(row=row + 4, column=0, columnspan=4, sticky="w", pady=2)
             tk.Label(disc, text="Audio", font=(ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
             ttk.Combobox(disc, textvariable=self.v_audio, state="readonly", width=11,
                          font=(ui, 11),
@@ -374,8 +384,13 @@ class OptionsPanel:
             entry.configure(state="normal" if manual else "disabled")
         self.scale_entry.configure(state="normal" if self.v_scale_on.get() else "disabled")
 
-    def apply_capabilities(self, exact, hevc):
+    def apply_capabilities(self, exact, hevc, hardware=True):
         """Disable what this ffmpeg can't do (re-encoding needs the libx264 encoder)."""
+        if not hardware or not exact:
+            self.v_hw.set(False)
+            self.cb_hw.configure(state="disabled")
+            self.hw_note.configure(text="no usable NVIDIA encoder was found" if exact
+                                   else "needs the libx264 encoder")
         if not exact:
             self.v_keyframe.set(True)
             for w in (self.cb_keyframe, self.cb_crop, self.cb_auto, self.btn_preview,
@@ -398,6 +413,8 @@ class OptionsPanel:
         if opts.skip_end > 0:
             self.v_end.set(f"{opts.skip_end:g}")
         self.v_subs.set(opts.subtitles)
+        if self.cb_hw.cget("state") != "disabled":
+            self.v_hw.set(opts.hardware != "off")
         self.v_reencode.set(opts.reencode)
         self.v_quality_on.set(opts.quality is not None)
         if opts.quality is not None:
@@ -474,6 +491,7 @@ class OptionsPanel:
             preset=None if preset == "default" else preset,
             codec="h265" if self.v_codec.get() == "H.265" else "h264",
             max_height=max_height, auto_crop=self.v_auto.get(),
+            hardware="auto" if self.v_hw.get() else "off",
             **{f"crop_{side}": crop[side] for side in SIDES})
         if self.dvd:
             fields.update(deinterlace=self.v_deint.get().lower(),
@@ -610,7 +628,7 @@ class App:
 
         self.v_chime = tk.BooleanVar(value=bool(self.settings["chime"]))
         self.v_quit_after = tk.BooleanVar(value=bool(self.settings["quit_after"]))
-        self.caps = {"exact": True, "hevc": True}      # what this ffmpeg can encode
+        self.caps = {"exact": True, "hevc": True, "hardware": True}   # what this ffmpeg can do
         self.v_output = tk.StringVar(value=self.settings["output_dir"])
         self.v_summary = tk.StringVar(value="Add files or folders to build a batch.")
         self.v_path = tk.StringVar(value="")
@@ -814,6 +832,29 @@ class App:
                 messagebox.showwarning("H.265 unavailable", str(e))
                 self.caps["hevc"] = False
         self.panel.apply_capabilities(**self.caps)
+        self.probe_hardware()
+
+    def probe_hardware(self):
+        """Try the graphics card's encoder (about a second) without holding up the window."""
+        self.hw_probe = queue.Queue()
+        threading.Thread(target=lambda: self.hw_probe.put(
+            bool(video_cleanup.hardware_encoders())), daemon=True).start()
+        self.root.after(200, self.poll_hardware)
+
+    def poll_hardware(self):
+        try:
+            found = self.hw_probe.get_nowait()
+        except queue.Empty:
+            self.root.after(200, self.poll_hardware)
+            return
+        self.hardware_found(found)
+
+    def hardware_found(self, found):
+        self.caps["hardware"] = found
+        if not found:
+            self.panel.apply_capabilities(**self.caps)
+            if self.job_dialog is not None and self.job_dialog.win.winfo_exists():
+                self.job_dialog.panel.apply_capabilities(**self.caps)
 
     # ------------------------------------------------------------ settings / log
 
@@ -826,6 +867,7 @@ class App:
         self.settings["quit_after"] = bool(self.v_quit_after.get())
         self.settings["codec"] = self.panel.v_codec.get()
         self.settings["preset"] = self.panel.v_preset.get()
+        self.settings["hardware"] = bool(self.panel.v_hw.get())
         self.settings["max_height"] = self.panel.v_maxh.get().strip() or DEFAULTS["max_height"]
         for side in SIDES:
             self.settings[f"crop_{side}"] = self.panel.v_crop[side].get().strip() or "0"
@@ -880,6 +922,9 @@ class App:
             parts.append("re-encode all")
         if opts.codec == "h265":
             parts.append("H.265")
+        if opts.hardware != "off" and (opts.reencode or opts.crop_active or opts.auto_crop
+                                       or opts.max_height or opts.codec == "h265"):
+            parts.append("graphics card")
         if opts.preset:
             parts.append(f"preset {opts.preset}")
         if opts.max_height:
@@ -1060,6 +1105,8 @@ class App:
     @staticmethod
     def describe_dvd(opts):
         parts = ["DVD", "H.265" if opts.codec == "h265" else "H.264"]
+        if opts.hardware != "off":
+            parts.append("graphics card")
         if opts.preset:
             parts.append(f"preset {opts.preset}")
         if opts.quality is not None:
