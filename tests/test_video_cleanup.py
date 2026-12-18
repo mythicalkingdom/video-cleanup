@@ -226,6 +226,45 @@ class CutsBetweenFrames(unittest.TestCase):
         self.assertGreater(psnr_frames(out, 301, base, 481), 30)
 
 
+class OutputName(unittest.TestCase):
+    def test_cleaning(self):
+        clean = vc.clean_output_name
+        self.assertEqual(clean(""), "")
+        self.assertEqual(clean("   "), "")
+        self.assertEqual(clean("  My Show S01E01.MP4 "), "My Show S01E01")
+        self.assertEqual(clean("a.b.c"), "a.b.c")
+        self.assertEqual(clean("name. "), "name")
+        for bad in ("a/b", "a\\b", "x:y", "what?", "a*b", 'q"q', "<a>", "a|b", "tab\there",
+                    "...", ".mp4", "x" * 201):
+            with self.assertRaises(ValueError, msg=bad):
+                clean(bad)
+
+    def test_a_chosen_name_is_used(self):
+        kind, out, _ = run(WORK / "base.mp4", vc.Options(output_name="Episode 1.mp4"),
+                           WORK / "named")
+        self.assertEqual(out.name, "Episode 1.mp4")
+        self.assertAlmostEqual(duration(out), 34.0, delta=0.1)
+
+    def test_an_existing_file_is_not_overwritten(self):
+        first = run(WORK / "base.mp4", vc.Options(output_name="same"), WORK / "named2")[1]
+        stamp = first.stat().st_mtime_ns
+        _, second, log = run(WORK / "base.mp4", vc.Options(output_name="same"), WORK / "named2")
+        self.assertEqual((first.name, second.name), ("same.mp4", "same (1).mp4"))
+        self.assertEqual(first.stat().st_mtime_ns, stamp)
+        self.assertIn("already exists", log)
+
+    def test_works_with_crop_and_without_ads(self):
+        _, out, _ = run(WORK / "margins.mp4", vc.Options(crop_left=80, crop_right=80,
+                                                         output_name="cropped clip",
+                                                         preset="ultrafast"), WORK / "named3")
+        self.assertEqual((out.name, size(out)), ("cropped clip.mp4", (480, 360)))
+
+    def test_survives_the_saved_batch(self):
+        from dataclasses import asdict
+        saved = json.loads(json.dumps(asdict(vc.Options(output_name="x y"))))
+        self.assertEqual(vc.Options(**saved).output_name, "x y")
+
+
 class Options(unittest.TestCase):
     def test_dry_run_writes_nothing(self):
         out = WORK / "dry"
@@ -529,6 +568,19 @@ class CommandLine(unittest.TestCase):
         r = self.cli("-o", "cli-real", "--auto-crop", "--preset", "ultrafast", "margins.mp4")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(size(WORK / "cli-real" / "margins (cropped).mp4"), (480, 360))
+
+    def test_output_name(self):
+        r = self.cli("-o", "cli-name", "--output-name", "Chosen name.mp4", "base.mp4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((WORK / "cli-name" / "Chosen name.mp4").exists())
+
+    def test_output_name_needs_one_file(self):
+        r = self.cli("-n", "--output-name", "x", "base.mp4", "offgrid.mp4")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("exactly one", r.stderr)
+        r = self.cli("-n", "--output-name", "a/b", "base.mp4")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("output-name", r.stderr)
 
     def test_bad_input_fails(self):
         self.assertNotEqual(self.cli("missing.mp4").returncode, 0)

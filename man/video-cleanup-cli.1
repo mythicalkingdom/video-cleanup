@@ -142,6 +142,12 @@ Lower is better and bigger; each step of about 6 roughly halves or doubles the f
 Without this option a whole H.264 video is encoded at 18 (near-lossless), a whole H.265
 video at 22 (which looks about the same), and the short stretches next to cuts at 14.
 .TP
+.BI \-\-output\-name " NAME"
+Name for the output file; \fB.mp4\fR is added.
+Allowed only when exactly one file comes out.
+An existing file is never overwritten: a number is added to the name.
+Without it the name is automatic, such as \(lq\fIname\fR (no ads).mp4\(rq.
+.TP
 .B \-\-list\-titles
 DVD: list the titles on the disc (length, chapters, picture and audio) and stop.
 .TP

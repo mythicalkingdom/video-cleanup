@@ -450,6 +450,9 @@ class App:
         self.btn_clear.pack(side=tk.RIGHT)
         self.btn_remove = self.button(bar, "Remove selected", self.remove_selected, primary=False)
         self.btn_remove.pack(side=tk.RIGHT, padx=(0, 10))
+        self.btn_name = self.button(bar, "Output name…", self.edit_name, primary=False)
+        self.btn_name.configure(state="disabled")
+        self.btn_name.pack(side=tk.RIGHT, padx=(0, 10))
 
         # -- batch list -------------------------------------------------------
         wrap = tk.Frame(main, bg="white", highlightthickness=1, highlightbackground=BORDER)
@@ -470,6 +473,7 @@ class App:
                                     text="No files yet.\nUse “Add files…”, “Add folder…” or “Add DVD…”.")
         self.empty_label.place(relx=0.5, rely=0.55, anchor="center")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.tree.bind("<Double-1>", self.on_double_click)
         tk.Label(main, textvariable=self.v_path, font=(self.mono, 9), fg=MUTED, bg="white",
                  anchor="w").pack(fill=tk.X, pady=(3, 0))
 
@@ -909,8 +913,34 @@ class App:
         except video_cleanup.ProcessingError as e:
             messagebox.showerror("Preview failed", str(e), parent=self.root)
 
+    NAME_MARK = "; name: "
+
+    def on_double_click(self, event):
+        if self.tree.identify_region(event.x, event.y) == "cell":
+            self.edit_name()
+
+    def edit_name(self):
+        """Choose the output file name of the selected waiting item."""
+        sel = self.tree.selection()
+        if self.running or len(sel) != 1 or sel[0] not in self.items \
+                or not self.is_pending(sel[0]):
+            return
+        iid = sel[0]
+        item = self.items[iid]
+        NameDialog(self, item, lambda name: self.set_name(iid, name))
+
+    def set_name(self, iid, name):
+        item = self.items[iid]
+        item["opts"] = replace(item["opts"], output_name=name)
+        base = self.tree.set(iid, "options").split(self.NAME_MARK)[0]
+        self.tree.set(iid, "options", base + (f"{self.NAME_MARK}{name}.mp4" if name else ""))
+        self.save_batch()
+
     def on_select(self, _event=None):
         sel = self.tree.selection()
+        self.btn_name.configure(state="normal" if len(sel) == 1 and not self.running
+                                and sel[0] in self.items and self.is_pending(sel[0])
+                                else "disabled")
         if len(sel) == 1 and sel[0] in self.items:
             self.v_path.set(str(self.items[sel[0]]["src"]))
         else:
@@ -981,6 +1011,7 @@ class App:
                   self.btn_start, self.btn_browse, self.btn_beside):
             b.configure(state=idle)
         self.btn_stop.configure(state="normal" if running else "disabled")
+        self.on_select()
 
     def start(self):
         todo = [iid for iid in self.items if self.is_pending(iid)]
@@ -1106,6 +1137,67 @@ class App:
             self.stop()
             return
         self.root.destroy()
+
+
+class NameDialog:
+    """Asks for the output file name of one batch item; empty means the automatic name."""
+
+    def __init__(self, app, item, done):
+        self.app, self.done = app, done
+        ui = app.ui
+        if item.get("title"):
+            example = f"{video_cleanup.dvd_name(item['src'])} - title {item['title']:02d}.mp4"
+            shown = f"{video_cleanup.dvd_name(item['src'])}, title {item['title']}"
+        else:
+            example = f"{Path(item['src']).stem} (no ads).mp4"
+            shown = Path(item["src"]).name
+        self.win = win = tk.Toplevel(app.root)
+        win.title("Output name")
+        win.configure(bg="white")
+        win.transient(app.root)
+        win.resizable(False, False)
+        body = tk.Frame(win, bg="white")
+        body.pack(fill=tk.BOTH, expand=True, padx=15, pady=12)
+        tk.Label(body, text=shown, font=(ui, 11), fg=NAVY, bg="white", anchor="w").pack(fill=tk.X)
+        tk.Label(body, text="Save the result as", font=(ui, 11), fg=TEXT, bg="white",
+                 anchor="w").pack(fill=tk.X, pady=(8, 2))
+        self.v = tk.StringVar(value=item["opts"].output_name)
+        row = tk.Frame(body, bg="white")
+        row.pack(fill=tk.X)
+        self.entry = ttk.Entry(row, textvariable=self.v, width=48, font=(ui, 11))
+        self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(row, text=".mp4", font=(ui, 11), fg=MUTED, bg="white").pack(side=tk.LEFT,
+                                                                           padx=(4, 0))
+        self.msg = tk.Label(body, text="", font=(ui, 10), fg=RED, bg="white", anchor="w")
+        self.msg.pack(fill=tk.X, pady=(3, 0))
+        tk.Label(body, text=f"Leave it empty for the automatic name, such as “{example}”. "
+                 "An existing file is never overwritten; a number is added instead.",
+                 font=(ui, 9), fg=MUTED, bg="white", anchor="w", wraplength=460,
+                 justify="left").pack(fill=tk.X)
+        btns = tk.Frame(body, bg="white")
+        btns.pack(fill=tk.X, pady=(12, 0))
+        app.button(btns, "Save", self.save).pack(side=tk.LEFT)
+        app.button(btns, "Use the automatic name", self.automatic, primary=False
+                   ).pack(side=tk.LEFT, padx=10)
+        app.button(btns, "Cancel", win.destroy, primary=False).pack(side=tk.LEFT)
+        win.bind("<Return>", lambda _e: self.save())
+        win.bind("<Escape>", lambda _e: win.destroy())
+        self.entry.focus_set()
+        self.entry.select_range(0, tk.END)
+        win.grab_set()
+
+    def save(self):
+        try:
+            name = video_cleanup.clean_output_name(self.v.get())
+        except ValueError as e:
+            self.msg.configure(text=str(e))
+            return
+        self.win.destroy()
+        self.done(name)
+
+    def automatic(self):
+        self.win.destroy()
+        self.done("")
 
 
 class DvdPicker:

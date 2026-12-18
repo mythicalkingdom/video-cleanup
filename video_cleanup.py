@@ -49,7 +49,7 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-__version__ = "1.2.2"      # the one place the version is set; releases are tagged v<this>
+__version__ = "1.3.0"      # the one place the version is set; releases are tagged v<this>
 DEFAULT_PATTERN = r"^\s*ad(vert(isement|ising)?)?s?\s*$"
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv"}
 PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow",
@@ -89,6 +89,7 @@ class Options:
     codec: str = "h264"           # "h265" re-encodes the whole video as HEVC
     max_height: int = 0           # scale the whole video down to at most this height (0 = off)
     auto_crop: bool = False       # find the unchanging borders and crop them (re-encodes everything)
+    output_name: str = ""         # name for the output file (without .mp4); "" = automatic
     deinterlace: str = "auto"     # DVD only: "auto" (frames flagged interlaced), "always", "off"
     dvd_audio: int = 0            # DVD only: 0 = all audio tracks, k = only track k (1-based)
 
@@ -496,6 +497,27 @@ def clip_ranges(ranges, lo, hi):
     return [(s, e) for s, e in out if e - s > 0.05]
 
 
+def clean_output_name(text):
+    """The output file name (without extension) for what the user typed: "" for none, else
+    the name with a trailing .mp4 removed. Raises ValueError, with a message fit to show,
+    if it can't be a file name."""
+    name = text.strip()
+    if name.lower().endswith(".mp4"):
+        name = name[:-4]
+    name = name.strip().rstrip(". ")
+    if not name:
+        if text.strip():
+            raise ValueError("That is not a usable file name.")
+        return ""
+    bad = sorted({c for c in name if c in '/\\:*?"<>|' or ord(c) < 32})
+    if bad:
+        shown = " ".join(c if ord(c) >= 32 else "(control character)" for c in bad)
+        raise ValueError(f"A file name can't contain: {shown}")
+    if len(name) > 200:
+        raise ValueError("That name is too long (200 characters at most).")
+    return name
+
+
 def unique_path(path):
     """path, or "name (1).ext", "name (2).ext" ... if it already exists."""
     if not path.exists():
@@ -778,7 +800,10 @@ def process(src, outdir, opts, log=print, progress=None):
     outdir.mkdir(parents=True, exist_ok=True)
     suffix = (OUT_SUFFIXES[0] if ads else OUT_SUFFIXES[2] if crop_vf
               else OUT_SUFFIXES[3] if whole else OUT_SUFFIXES[1])
-    dst = unique_path(outdir / f"{src.stem}{suffix}.mp4")
+    stem = clean_output_name(opts.output_name) or f"{src.stem}{suffix}"
+    dst = unique_path(outdir / f"{stem}.mp4")
+    if opts.output_name and dst.name != f"{stem}.mp4":
+        log(f"    note: {stem}.mp4 already exists, so the result is {dst.name}")
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
             tmp = Path(tmpname)
@@ -1096,7 +1121,10 @@ def process_dvd(source, title, outdir, opts, log=print, progress=None):
         return "planned", None
 
     outdir.mkdir(parents=True, exist_ok=True)
-    dst = unique_path(outdir / f"{name} - title {title:02d}.mp4")
+    stem = clean_output_name(opts.output_name) or f"{name} - title {title:02d}"
+    dst = unique_path(outdir / f"{stem}.mp4")
+    if opts.output_name and dst.name != f"{stem}.mp4":
+        log(f"    note: {stem}.mp4 already exists, so the result is {dst.name}")
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
             meta = Path(tmpname) / "meta.txt"
@@ -1219,6 +1247,9 @@ def main():
     ap.add_argument("--deinterlace", choices=("auto", "off", "always"), default="auto",
                     help="DVD: 'auto' deinterlaces frames flagged as interlaced (default), "
                          "'always' deinterlaces every frame, 'off' leaves the picture alone")
+    ap.add_argument("--output-name", metavar="NAME", default="",
+                    help="name for the output file, without .mp4 (only when one file comes "
+                         "out; default: automatic, such as '<name> (no ads)')")
     ap.add_argument("--keep-ads", action="store_true",
                     help="do not remove the advertisement chapters (for use with the other "
                          "options, such as --crop-left or --skip-start)")
@@ -1243,7 +1274,11 @@ def main():
                    reencode=args.reencode, quality=args.quality,
                    preset=args.preset, codec=args.codec, max_height=args.max_height,
                    auto_crop=args.auto_crop, deinterlace=args.deinterlace,
-                   dvd_audio=args.audio_track)
+                   dvd_audio=args.audio_track, output_name=args.output_name)
+    try:
+        clean_output_name(args.output_name)
+    except ValueError as e:
+        sys.exit(f"error: bad --output-name: {e}")
     discs = [p for p in args.inputs if is_dvd_source(p)]
     files = [p for p in args.inputs if p not in discs]
     try:
@@ -1257,6 +1292,11 @@ def main():
     except DependencyError as e:
         sys.exit(f"error: {e}")
 
+    items = gather_inputs(files, args.recursive) if files else []
+    if not items and not discs:
+        sys.exit("error: no input files")
+    if args.output_name and not args.list_titles and len(items) + len(discs) > 1:
+        sys.exit("error: --output-name needs exactly one file to come out")
     ok = True
     for disc in discs:
         try:
@@ -1267,6 +1307,8 @@ def main():
             numbers = pick_titles(titles, args.title)
             if not numbers:
                 raise ProcessingError("no title to convert (try --list-titles)")
+            if args.output_name and (len(numbers) > 1 or len(args.inputs) > 1):
+                sys.exit("error: --output-name needs exactly one file to come out")
             if args.title == "auto" and len(titles) > 1:
                 print(f"{dvd_name(disc)}: using the longest title ({numbers[0]}); "
                       "--list-titles shows them all, --title picks others")
@@ -1284,9 +1326,7 @@ def main():
     if args.list_titles and not files:
         sys.exit(0 if ok else 1)
 
-    items = gather_inputs(files, args.recursive) if files else []
-    if not items and not discs:
-        sys.exit("error: no input files")
+
     for src, rel in items:
         outdir = args.outdir / rel if args.outdir else src.parent
         try:

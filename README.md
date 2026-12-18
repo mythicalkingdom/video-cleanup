@@ -53,7 +53,7 @@ release; the workflow can also be started by hand from the Actions tab.
 Debian, Ubuntu and derivatives can install the `.deb` from the releases page:
 
 ```
-sudo apt install ./video-cleanup_1.2.2_all.deb
+sudo apt install ./video-cleanup_1.3.0_all.deb
 ```
 
 It pulls in Python 3, Tk and ffmpeg, adds a "Video Cleanup" menu entry, and installs two
@@ -85,6 +85,9 @@ Files are only changed if they contain an advertisement chapter (or you ask for
 start/end skip), or `<name> (cropped).mp4` when only a crop was done. An existing file is **never overwritten**: a number is added instead,
 for example `<name> (no ads) (1).mp4`.
 
+You can choose the name yourself for a single file: `--output-name NAME` on the command line, or
+**Output name…** on a row in the window. DVD titles are named `<disc> - title NN.mp4`.
+
 ### What is not carried over
 
 The **chapters** (minus the advertisement ones, re-timed to the new video) and the file's
@@ -115,6 +118,7 @@ skipped.
 | `--crop-left PX`, `--crop-right PX`, `--crop-top PX`, `--crop-bottom PX` | Crop that many pixels from each edge. This **re-encodes the whole video** (libx264, CRF 18), so it takes minutes instead of seconds; the audio is still copied. Cuts are exact. See below. |
 | `--reencode` | Re-encode the **whole video** (libx264) instead of copying it. Slow, but the cuts are exact and the quality is uniform. Implied by any crop. |
 | `--quality CRF` | x264 quality for everything that is re-encoded, 0-51: lower is better and bigger (18 near-lossless, 23 is x264's own default). Default: 18 for a whole video, 14 for the short stretches next to cuts. |
+| `--output-name NAME` | Name for the output file (`.mp4` is added). Only when exactly one file comes out; an existing file is never overwritten (a number is added). Default: automatic, such as `<name> (no ads).mp4`. |
 | `--keep-ads` | Do not remove the advertisement chapters. Use it with the other options, for example `--keep-ads --crop-left 80` crops a video and leaves its ads in. |
 | `--auto-crop` | Find the borders that never change (black bars, or static margins such as the page around a screen capture) and crop them. Re-encodes the whole video. With `--dry-run` it only reports what it found. |
 | `--max-height PX` | Scale the picture down to at most PX high (never up), keeping its shape. Re-encodes the whole video. |
@@ -276,6 +280,8 @@ python3 video_cleanup_gui.py
    Auto-detect works.) The chosen items are added to the batch list
    **with a snapshot of those options**, so different items can have different options.
    Folders are expanded into individual files when added.
+   To choose the name of one result, select its row and click **Output name…** (or double-click
+   the row) before starting; the name shows in the Options column.
 3. Optionally choose an **output folder**. Leave it empty to save next to the originals.
 4. Click **Start**. The batch runs in a background thread; each row shows Running, Done,
    Skipped or Failed, with a progress bar and a log underneath. **Stop after current
@@ -335,9 +341,10 @@ when it is missing. A workflow runs them on every push.
 
 The version is set in one place: `__version__` in `video_cleanup.py`. It is shown under the
 title in the window, printed by `video-cleanup-cli --version`, and used for the installer and
-the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.2.2`) and
+the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.3.0`) and
 push the tag. The release workflow builds the Windows exe and installer and the `.deb`, and
 fails if the tag and `__version__` differ.
+Also run `tools/build-deb.sh` to build the same `.deb` locally in `dist/`.
 
 ## License
 
