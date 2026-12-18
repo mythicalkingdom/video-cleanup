@@ -53,7 +53,7 @@ release; the workflow can also be started by hand from the Actions tab.
 Debian, Ubuntu and derivatives can install the `.deb` from the releases page:
 
 ```
-sudo apt install ./video-cleanup_1.3.1_all.deb
+sudo apt install ./video-cleanup_1.4.0_all.deb
 ```
 
 It pulls in Python 3, Tk and ffmpeg, adds a "Video Cleanup" menu entry, and installs two
@@ -86,7 +86,7 @@ start/end skip), or `<name> (cropped).mp4` when only a crop was done. An existin
 for example `<name> (no ads) (1).mp4`.
 
 You can choose the name yourself for a single file: `--output-name NAME` on the command line, or
-**Output name…** on a row in the window. DVD titles are named `<disc> - title NN.mp4`.
+the job options window in the app (click the row). DVD titles are named `<disc> - title NN.mp4`.
 
 ### What is not carried over
 
@@ -112,7 +112,7 @@ skipped.
 |---|---|
 | `-o`, `--output-dir DIR` | Write results to `DIR` (created if needed). Default: beside each input. With `-r`, the subfolder layout is mirrored under `DIR`. |
 | `-r`, `--recursive` | Also process video files in subfolders of any folder given. |
-| `--subtitles` | Carry text subtitles into the output, re-timed to match the cuts. |
+| `--subtitles` | Carry text subtitles into the output, re-timed to match the cuts. Each track keeps its language, name and its default, forced and hearing-impaired flags. |
 | `--skip-start SEC` | Drop the first ~`SEC` seconds (e.g. a banner), cutting at the **nearest keyframe**. |
 | `--skip-end SEC` | Drop the last ~`SEC` seconds, cutting at the nearest keyframe. |
 | `--crop-left PX`, `--crop-right PX`, `--crop-top PX`, `--crop-bottom PX` | Crop that many pixels from each edge. This **re-encodes the whole video** (libx264, CRF 18), so it takes minutes instead of seconds; the audio is still copied. Cuts are exact. See below. |
@@ -283,8 +283,10 @@ python3 video_cleanup_gui.py
    Auto-detect works.) The chosen items are added to the batch list
    **with a snapshot of those options**, so different items can have different options.
    Folders are expanded into individual files when added.
-   To choose the name of one result, select its row and click **Output name…** (or double-click
-   the row) before starting; the name shows in the Options column.
+   To change one job, click its row (Shift or Ctrl-click selects several rows without opening
+   it): the **job options** window shows that job's options and its output name. **Save changes**
+   keeps them for that job; **Use the main window's options** copies the main window's current
+   values in (the name stays). A job can change until it starts; a running or finished one can't.
 3. Optionally choose an **output folder**. Leave it empty to save next to the originals.
 4. Click **Start**. The batch runs in a background thread; each row shows Running, Done,
    Skipped or Failed, with a progress bar and a log underneath. **Stop after current
@@ -323,7 +325,11 @@ mk_ssh project. The window icon is `video_cleanup.png` next to `video_cleanup_gu
 - **Exact cuts need H.264 video.** Other codecs fall back to keyframe cuts, with a
   warning.
 - **Subtitles:** only text tracks (for example `mov_text`, SRT, WebVTT) are carried
-  over; bitmap subtitles are not. Styling tags are simplified.
+  over, with their language, name and default / forced / hearing-impaired flags (the name
+  is stored as the MP4 track's handler name, which is what players show). Styling tags are
+  simplified. Bitmap subtitles (DVD, Blu-ray) are not carried over; the log names each one it
+  leaves out. An MP4 written by ffmpeg always marks its first subtitle track as default, even
+  if the source had no default track.
 - **Timing precision:** video cuts are frame-exact. Audio is copied, so it is cut on
   audio-frame boundaries (about 21 ms), which is not noticeable. Sync was checked from
   timestamps on H.264/AAC files with chapter-marked ads and by listening to two of them; if you hit a
@@ -344,7 +350,7 @@ when it is missing. A workflow runs them on every push.
 
 The version is set in one place: `__version__` in `video_cleanup.py`. It is shown under the
 title in the window, printed by `video-cleanup-cli --version`, and used for the installer and
-the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.3.1`) and
+the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.4.0`) and
 push the tag. The release workflow builds the Windows exe and installer and the `.deb`, and
 fails if the tag and `__version__` differ.
 Also run `tools/build-deb.sh` to build the same `.deb` locally in `dist/`.

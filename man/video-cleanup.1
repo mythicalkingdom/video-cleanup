@@ -10,11 +10,14 @@ opens a window around
 Add files, whole folders or DVD titles to a batch list, choose the options, and press
 .BR Start .
 The batch runs in the background and the list shows the status of each item.
-.SS Output name
-To choose the name of one result, select its row and press \fBOutput name\|.\|.\|.\fR (or
-double-click the row) before starting the batch.
-An empty name means the automatic one.
-The name is shown in the Options column and is kept with the saved batch.
+.SS Changing one job
+Click a waiting row to open its job options: the same options as the main window, and the name
+of the output file (empty means the automatic name).
+\fBSave changes\fR keeps them for that job; \fBUse the main window's options\fR copies the
+main window's current values in, leaving the name alone.
+A job can be changed until it starts; one that is running or finished cannot.
+Shift-click or Ctrl-click selects several rows without opening the options.
+The changes are shown in the Options column and kept with the saved batch.
 .SS Adding a DVD
 \fBAdd DVD\|.\|.\|.\fR offers the optical drives it finds (such as \fB/dev/sr0\fR) as well as a disc image (\fB.iso\fR) or a folder holding \fBVIDEO_TS\fR,
 reads the disc, and lists its titles.

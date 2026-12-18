@@ -49,7 +49,7 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-__version__ = "1.3.1"      # the one place the version is set; releases are tagged v<this>
+__version__ = "1.4.0"      # the one place the version is set; releases are tagged v<this>
 DEFAULT_PATTERN = r"^\s*ad(vert(isement|ising)?)?s?\s*$"
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv"}
 PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow",
@@ -532,13 +532,29 @@ def unique_path(path):
 
 # ---------------------------------------------------------------- subtitles
 
-def subtitle_tracks(path):
-    """Text subtitle streams of the file: list of (stream_index, language)."""
-    data = json.loads(_run(["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries",
-                            "stream=index,codec_name:stream_tags=language", "-of", "json",
-                            str(path)]))
-    return [(s["index"], s.get("tags", {}).get("language", "und"))
-            for s in data.get("streams", []) if s.get("codec_name") in TEXT_SUB_CODECS]
+SUB_FLAGS = ("default", "forced", "hearing_impaired")   # kept on each subtitle track
+_GENERIC_HANDLER = re.compile(r"^(subtitle|sub|text|sbtl)\w*$", re.I)   # not a real name
+
+
+def subtitle_streams(path):
+    """All subtitle streams of the file, as dicts: index, codec, language, title and the
+    flags in SUB_FLAGS. The title is the track name; an MP4 keeps it as the handler name,
+    unless that is only the generic one ffmpeg writes."""
+    data = json.loads(_run(
+        ["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries",
+         "stream=index,codec_name:stream_tags=language,title,handler_name"
+         ":stream_disposition=" + ",".join(SUB_FLAGS), "-of", "json", str(path)]))
+    out = []
+    for s in data.get("streams", []):
+        tags, disp = s.get("tags", {}), s.get("disposition", {})
+        title = (tags.get("title") or "").strip()
+        handler = (tags.get("handler_name") or "").strip()
+        if not title and handler and not _GENERIC_HANDLER.match(handler.replace(" ", "")):
+            title = handler
+        out.append({"index": s["index"], "codec": s.get("codec_name", ""),
+                    "lang": tags.get("language", "und"), "title": title,
+                    "flags": [f for f in SUB_FLAGS if disp.get(f)]})
+    return out
 
 
 _TS = r"(\d+):(\d\d):(\d\d)[,.](\d{3})"
@@ -574,9 +590,17 @@ def write_srt(cues, path):
 
 
 def build_subtitles(src, ranges, tmp, log):
-    """Extract each text subtitle track, re-time it, return [(srt_path, language)]."""
+    """Extract each text subtitle track, re-time it, return [(srt_path, track)] where track is
+    the subtitle_streams entry (language, title, flags). Picture-based tracks (DVD, Blu-ray)
+    can't be carried into an MP4; they are named in the log."""
     subs = []
-    for idx, lang in subtitle_tracks(src):
+    streams = subtitle_streams(src)
+    for t in streams:
+        if t["codec"] not in TEXT_SUB_CODECS:
+            log(f"    note: subtitle track {t['index']} ({t['lang']}) is picture-based "
+                f"({t['codec'] or 'unknown'}) and can't be carried over")
+    for track in (t for t in streams if t["codec"] in TEXT_SUB_CODECS):
+        idx, lang = track["index"], track["lang"]
         raw = tmp / f"sub{idx}_raw.srt"
         try:
             run_ffmpeg("-i", str(src), "-map", f"0:{idx}", "-c:s", "srt", str(raw))
@@ -587,8 +611,10 @@ def build_subtitles(src, ranges, tmp, log):
                            ranges, BASE)      # BASE: the final mux shifts everything back
         out = tmp / f"sub{idx}.srt"
         write_srt(cues, out)
-        subs.append((out, lang))
-        log(f"    subtitles ({lang}): {len(cues)} cue(s) kept")
+        subs.append((out, track))
+        name = f" \"{track['title']}\"" if track["title"] else ""
+        flags = f" [{', '.join(track['flags'])}]" if track["flags"] else ""
+        log(f"    subtitles ({lang}){name}{flags}: {len(cues)} cue(s) kept")
     return subs
 
 
@@ -829,10 +855,13 @@ def process(src, outdir, opts, log=print, progress=None):
             if (opts.codec == "h265" and whole) or (
                     vinfo.get("codec_name") == "hevc" and not whole):
                 sub_args += ["-tag:v", "hvc1"]         # the tag Apple players and TVs expect
-            for k, (srt, lang) in enumerate(subs):
+            for k, (srt, track) in enumerate(subs):
                 inputs += ["-i", srt.name]
                 maps += ["-map", f"{n}:0"]
-                sub_args += [f"-metadata:s:s:{k}", f"language={lang}"]
+                sub_args += [f"-metadata:s:s:{k}", f"language={track['lang']}"]
+                if track["title"]:                  # players show the handler name
+                    sub_args += [f"-metadata:s:s:{k}", f"handler_name={track['title']}"]
+                sub_args += [f"-disposition:s:{k}", "+".join(track["flags"]) or "0"]
                 n += 1
             if subs:
                 sub_args = ["-c:s", "mov_text", *sub_args]

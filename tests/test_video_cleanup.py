@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -147,6 +148,20 @@ def setUpModule():
                    "3\n00:00:20,000 --> 00:00:22,000\nafter\n\n")
     ff("-i", str(WORK / "base.mp4"), "-i", str(srt), "-map", "0", "-map", "1", "-c", "copy",
        "-c:s", "mov_text", str(WORK / "subs.mp4"))
+
+
+    # three text tracks with names and flags, as a downloaded Matroska file has them
+    (WORK / "t2.srt").write_text("1\n00:00:03,000 --> 00:00:05,000\nhola\n\n"
+                                 "2\n00:00:12,000 --> 00:00:14,000\nanuncio\n\n"
+                                 "3\n00:00:20,000 --> 00:00:22,000\ndespues\n\n")
+    ff("-i", str(WORK / "base.mp4"), "-i", str(srt), "-i", str(WORK / "t2.srt"), "-i", str(srt),
+       "-map", "0:v", "-map", "0:a", "-map", "1", "-map", "2", "-map", "3", "-map_chapters", "0",
+       "-c:v", "copy", "-c:a", "copy", "-c:s", "srt",
+       "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English",
+       "-metadata:s:s:1", "language=spa", "-metadata:s:s:1", "title=Español (forzado)",
+       "-metadata:s:s:2", "language=eng", "-metadata:s:s:2", "title=English SDH",
+       "-disposition:s:0", "default", "-disposition:s:1", "forced",
+       "-disposition:s:2", "hearing_impaired", str(WORK / "subflags.mkv"))
 
 
 def tearDownModule():
@@ -413,6 +428,47 @@ class Subtitles(unittest.TestCase):
         cues = [(round(a, 1), round(b, 1), t) for a, b, t in vc.parse_srt(text)]
         self.assertEqual(cues, [(2.0, 4.0, "before"), (14.0, 16.0, "after")])
 
+    @staticmethod
+    def sub_tracks(path):
+        return [(t["lang"], t["title"], t["flags"]) for t in vc.subtitle_streams(path)]
+
+    EXPECTED = [("eng", "English", ["default"]), ("spa", "Español (forzado)", ["forced"]),
+                ("eng", "English SDH", ["hearing_impaired"])]
+
+    def test_names_and_flags_are_kept(self):
+        _, out, log = run(WORK / "subflags.mkv", vc.Options(subtitles=True), WORK / "flags")
+        self.assertEqual(self.sub_tracks(out), self.EXPECTED)
+        self.assertIn('"Español (forzado)" [forced]', log)
+
+    def test_cues_of_every_track_are_cut(self):
+        _, out, _ = run(WORK / "subflags.mkv", vc.Options(subtitles=True), WORK / "flags2")
+        text = subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-map", "0:s:1",
+                               "-f", "srt", "-"], capture_output=True, text=True,
+                              check=True).stdout
+        self.assertEqual([(round(a), round(b), t) for a, b, t in vc.parse_srt(text)],
+                         [(3, 5, "hola"), (14, 16, "despues")])
+
+    def test_names_survive_cutting_the_result_again(self):
+        _, first, _ = run(WORK / "subflags.mkv", vc.Options(subtitles=True), WORK / "flags3")
+        _, again, _ = run(first, vc.Options(subtitles=True, reencode=True, preset="ultrafast"),
+                          WORK / "flags4")
+        self.assertEqual(self.sub_tracks(again), self.EXPECTED)
+
+    def test_picture_tracks_are_named_in_the_log(self):
+        fake = [{"index": 3, "codec": "dvd_subtitle", "lang": "spa", "title": "", "flags": []},
+                {"index": 4, "codec": "hdmv_pgs_subtitle", "lang": "eng", "title": "",
+                 "flags": ["forced"]}]
+        old, vc.subtitle_streams = vc.subtitle_streams, lambda path: fake
+        self.addCleanup(setattr, vc, "subtitle_streams", old)
+        lines = []
+        self.assertEqual(vc.build_subtitles(WORK / "base.mp4", [(0, 10)], WORK, lines.append), [])
+        self.assertEqual(len(lines), 2)
+        self.assertIn("track 3 (spa) is picture-based (dvd_subtitle)", lines[0])
+
+    def test_generic_handler_names_are_not_titles(self):
+        # an MP4 made by ffmpeg calls every subtitle track "SubtitleHandler"
+        self.assertEqual([t["title"] for t in vc.subtitle_streams(WORK / "subs.mp4")], [""])
+
     def test_left_out_by_default(self):
         _, out, _ = run(WORK / "subs.mp4", vc.Options(), WORK / "nosub")
         self.assertNotIn("subtitle", [c[0] for c in codecs(out)])
@@ -611,6 +667,157 @@ class DvdHelpers(unittest.TestCase):
                                         vc.Options(dry_run=True), log=lines.append)[0],
                          "planned")
         self.assertTrue(any("slideshow" in x for x in lines))
+
+
+class JobDialogs(unittest.TestCase):
+    """The window: click a waiting row, change its options and output name."""
+
+    def setUp(self):
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            import video_cleanup_gui as g
+            self.root = tk.Tk()
+        except Exception as e:                          # no tkinter or no display
+            self.skipTest(f"no window available: {e}")
+        self.g, self.tk = g, tk
+        folder = Path(tempfile.mkdtemp(dir=WORK))
+        for name in ("SETTINGS_FILE", "BATCH_FILE"):    # keep the real settings untouched
+            self.addCleanup(setattr, g, name, getattr(g, name))
+        g.SETTINGS_FILE, g.BATCH_FILE = folder / "settings.json", folder / "batch.json"
+        self.errors, self.infos = [], []
+        for name, sink in (("showerror", self.errors), ("showinfo", self.infos)):
+            self.addCleanup(setattr, messagebox, name, getattr(messagebox, name))
+            setattr(messagebox, name, lambda title, text, sink=sink, **k: sink.append(text))
+        self.app = g.App(self.root)
+        self.addCleanup(self.root.destroy)
+        self.app.add_paths([WORK / "base.mp4", WORK / "offgrid.mp4"])
+        self.a, self.b = list(self.app.items)
+        self.root.update()
+
+    def click(self, iid, state=0):
+        bbox = self.app.tree.bbox(iid)
+        event = type("Event", (), {"state": state, "x": 5, "y": bbox[1] + 3})()
+        self.app.row_clicked(event)
+        return self.app.job_dialog
+
+    def test_a_click_opens_a_waiting_row_only(self):
+        self.assertIsNone(self.click(self.a, state=0x1), "Shift-click only selects")
+        self.assertIsNone(self.click(self.a, state=0x4), "Ctrl-click only selects")
+        self.app.tree.set(self.b, "status", "Running… 5%")
+        self.assertIsNone(self.click(self.b))
+        self.app.tree.set(self.b, "status", "Done → x.mp4")
+        self.assertIsNone(self.click(self.b))
+        self.app.tree.set(self.b, "status", "Failed: x")
+        self.assertIsNotNone(self.click(self.b), "a failed job can be changed and retried")
+
+    def test_changes_are_applied_to_that_job_only(self):
+        dlg = self.click(self.a)
+        p = dlg.panel
+        p.v_keyframe.set(True)
+        p.v_start_on.set(True)
+        p.v_start.set("7")
+        p.v_subs.set(True)
+        dlg.v_name.set("Episode One.mp4")
+        dlg.save()
+        o = self.app.items[self.a]["opts"]
+        self.assertEqual((o.exact, o.skip_start, o.subtitles, o.output_name),
+                         (False, 7.0, True, "Episode One"))
+        row = self.app.tree.set(self.a, "options")
+        self.assertIn("skip start 7s", row)
+        self.assertIn("name: Episode One.mp4", row)
+        other = self.app.items[self.b]["opts"]
+        self.assertEqual((other.exact, other.skip_start, other.output_name), (True, 0.0, ""))
+
+    def test_the_dialog_shows_what_the_job_has(self):
+        self.app.panel.v_crop_on.set(True)
+        self.app.panel.v_crop["left"].set("80")
+        self.app.panel.v_codec.set("H.264")
+        self.app.add_paths([WORK / "margins.mp4"])
+        iid = list(self.app.items)[-1]
+        self.app.panel.v_crop_on.set(False)              # the main window moves on ...
+        p = self.click(iid).panel                          # ... the job keeps its own
+        self.assertEqual((p.v_crop_on.get(), p.v_crop["left"].get()), (True, "80"))
+
+    def test_bad_values_are_refused_and_change_nothing(self):
+        dlg = self.click(self.a)
+        dlg.panel.v_start_on.set(True)
+        dlg.panel.v_start.set("abc")
+        dlg.save()
+        self.assertTrue(self.errors)
+        self.assertEqual(self.app.items[self.a]["opts"].skip_start, 0.0)
+        self.assertTrue(dlg.win.winfo_exists(), "the dialog stays open")
+        dlg.panel.v_start_on.set(False)
+        dlg.v_name.set("a/b")
+        dlg.save()
+        self.assertIn("can't contain", dlg.msg.cget("text"))
+        self.assertEqual(self.app.items[self.a]["opts"].output_name, "")
+
+    def test_use_the_main_windows_options_keeps_the_name(self):
+        dlg = self.click(self.a)
+        dlg.v_name.set("Mine")
+        dlg.save()
+        self.app.panel.v_preset.set("veryfast")
+        self.app.panel.v_scale_on.set(True)
+        self.app.panel.v_maxh.set("360")
+        dlg = self.click(self.a)
+        dlg.use_main()
+        self.assertEqual((dlg.panel.v_preset.get(), dlg.panel.v_maxh.get(), dlg.v_name.get()),
+                         ("veryfast", "360", "Mine"))
+        self.assertEqual(self.app.items[self.a]["opts"].preset, None, "nothing saved yet")
+
+    def test_a_job_that_has_started_can_no_longer_be_saved(self):
+        dlg = self.click(self.a)
+        dlg.v_name.set("Too late")
+        self.app.tree.set(self.a, "status", "Running… 1%")
+        dlg.save()
+        self.assertTrue(self.infos)
+        self.assertEqual(self.app.items[self.a]["opts"].output_name, "")
+
+    def test_a_dvd_job_has_its_own_options(self):
+        iid = self.app.tree.insert("", "end", values=("Disc - title 3", "DVD", "Queued"))
+        self.app.items[iid] = {"src": Path("disc.iso"), "rel": Path("."), "title": 3,
+                               "opts": vc.Options(dvd_audio=2, deinterlace="off")}
+        dlg = self.click(iid)
+        p = dlg.panel
+        self.assertTrue(p.dvd)
+        self.assertIsNone(p.cb_keyframe, "no ad or skip rows for a disc")
+        self.assertEqual((p.v_audio.get(), p.v_deint.get()), ("Track 2", "Off"))
+        p.v_audio.set("All tracks")
+        p.v_deint.set("Always")
+        p.v_scale_on.set(True)
+        p.v_maxh.set("240")
+        dlg.v_name.set("Chosen")
+        dlg.save()
+        o = self.app.items[iid]["opts"]
+        self.assertEqual((o.dvd_audio, o.deinterlace, o.max_height, o.output_name),
+                         (0, "always", 240, "Chosen"))
+        self.assertIn("max height 240", self.app.tree.set(iid, "options"))
+
+    def test_changes_survive_a_restart(self):
+        dlg = self.click(self.a)
+        dlg.v_name.set("Kept")
+        dlg.panel.v_subs.set(True)
+        dlg.save()
+        saved = json.loads(self.g.BATCH_FILE.read_text())["items"][0]
+        self.assertEqual((saved["opts"]["output_name"], saved["opts"]["subtitles"]),
+                         ("Kept", True))
+
+    def test_the_edited_job_is_what_runs(self):
+        dlg = self.click(self.a)
+        dlg.v_name.set("Edited job")
+        dlg.panel.v_keyframe.set(True)
+        dlg.save()
+        self.app.v_output.set(str(WORK / "gui-run"))
+        self.app.tree.delete(self.b)
+        self.app.items.pop(self.b)
+        self.app.start()
+        deadline = time.time() + 120
+        while self.app.running and time.time() < deadline:
+            self.root.update()
+            time.sleep(0.05)
+        self.assertEqual(self.app.tree.set(self.a, "status"), "Done → Edited job.mp4")
+        self.assertTrue((WORK / "gui-run" / "Edited job.mp4").exists())
 
 
 class CommandLine(unittest.TestCase):

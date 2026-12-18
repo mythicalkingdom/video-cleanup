@@ -233,6 +233,349 @@ class ThinScrollbar(tk.Canvas):
         self._paint(active=True)
 
 
+class OptionsPanel:
+    """The option widgets (cuts, crop, size, codec ...) for one set of options. The main window
+    has one for the items added next; the job dialog has one for the job being changed.
+    dvd=True shows what applies to a DVD title: no ad, skip or subtitle rows, but the
+    deinterlace and audio track choices."""
+
+    def __init__(self, app, parent, dvd=False, show_recursive=False, on_preview=None):
+        self.app, self.dvd = app, dvd
+        d, ui = app.settings, app.ui
+        self.v_remove_ads = tk.BooleanVar(value=True)
+        self.v_keyframe = tk.BooleanVar(value=False)
+        self.v_start_on = tk.BooleanVar(value=False)
+        self.v_end_on = tk.BooleanVar(value=False)
+        self.v_start = tk.StringVar(value=d["skip_start"])
+        self.v_end = tk.StringVar(value=d["skip_end"])
+        self.v_reencode = tk.BooleanVar(value=False)
+        self.v_quality_on = tk.BooleanVar(value=False)
+        self.v_quality = tk.StringVar(value=d["quality"])
+        self.v_codec = tk.StringVar(value=d["codec"])
+        self.v_preset = tk.StringVar(value=d["preset"])
+        self.v_scale_on = tk.BooleanVar(value=False)
+        self.v_maxh = tk.StringVar(value=d["max_height"])
+        self.v_auto = tk.BooleanVar(value=False)
+        self.v_crop_on = tk.BooleanVar(value=False)
+        self.v_crop = {side: tk.StringVar(value=d[f"crop_{side}"]) for side in SIDES}
+        self.v_subs = tk.BooleanVar(value=False)
+        self.v_recursive = tk.BooleanVar(value=False)
+        self.v_deint = tk.StringVar(value="Auto")
+        self.v_audio = tk.StringVar(value="All tracks")
+        self.cb_keyframe = self.cb_reencode = self.btn_preview = None
+
+        self.frame = opt = tk.Frame(parent, bg="white")
+        row = 0
+        if not dvd:
+            ttk.Checkbutton(opt, text="Remove ads (the advertisement chapters)",
+                            variable=self.v_remove_ads).grid(
+                row=0, column=0, columnspan=4, sticky="w", pady=2)
+            self.cb_keyframe = ttk.Checkbutton(
+                opt, text="Keyframe cuts only (no re-encoding; a little ad may remain)",
+                variable=self.v_keyframe)
+            self.cb_keyframe.grid(row=1, column=0, columnspan=4, sticky="w", pady=2)
+            self.start_entry = self.seconds_row(opt, 2, "Skip start", self.v_start_on,
+                                                self.v_start)
+            self.end_entry = self.seconds_row(opt, 3, "Skip end", self.v_end_on, self.v_end)
+            ttk.Checkbutton(opt, text="Include subtitles", variable=self.v_subs).grid(
+                row=4, column=0, columnspan=2, sticky="w", pady=2)
+            if show_recursive:
+                ttk.Checkbutton(opt, text="Include subfolders (for folders)",
+                                variable=self.v_recursive).grid(
+                    row=4, column=2, columnspan=2, sticky="w", pady=2)
+            row = 5
+        opt.columnconfigure(3, weight=1)        # extra width goes to the last column
+        crop = tk.Frame(opt, bg="white")
+        crop.grid(row=row, column=0, columnspan=4, sticky="w", pady=2)
+        self.cb_crop = ttk.Checkbutton(crop, text="Crop (pixels)", variable=self.v_crop_on)
+        self.cb_crop.pack(side=tk.LEFT, padx=(0, 8))
+        self.crop_entries = []
+        for side in SIDES:
+            tk.Label(crop, text=side.capitalize(), font=(ui, 10), fg=MUTED,
+                     bg="white").pack(side=tk.LEFT, padx=(6, 3))
+            entry = ttk.Entry(crop, textvariable=self.v_crop[side], width=5, font=(ui, 11))
+            entry.pack(side=tk.LEFT)
+            self.crop_entries.append(entry)
+        self.cb_auto = ttk.Checkbutton(crop, text="Auto-detect", variable=self.v_auto)
+        self.cb_auto.pack(side=tk.LEFT, padx=(14, 8))
+        if on_preview:
+            self.btn_preview = app.button(crop, "Preview…", on_preview, primary=False)
+            self.btn_preview.configure(padx=10, pady=2)
+            self.btn_preview.pack(side=tk.LEFT)
+
+        enc = tk.Frame(opt, bg="white")
+        enc.grid(row=row + 1, column=0, columnspan=4, sticky="w", pady=2)
+        if not dvd:
+            self.cb_reencode = ttk.Checkbutton(enc, text="Re-encode the whole video",
+                                               variable=self.v_reencode)
+            self.cb_reencode.pack(side=tk.LEFT, padx=(0, 14))
+        self.cb_scale = ttk.Checkbutton(enc, text="Max height", variable=self.v_scale_on)
+        self.cb_scale.pack(side=tk.LEFT, padx=(0, 6))
+        self.scale_entry = ttk.Entry(enc, textvariable=self.v_maxh, width=6, font=(ui, 11))
+        self.scale_entry.pack(side=tk.LEFT)
+        tk.Label(enc, text="pixels." if dvd else
+                 "pixels. Crop, scale and H.265 all re-encode the whole video (slow)",
+                 font=(ui, 10), fg=MUTED, bg="white").pack(side=tk.LEFT, padx=(8, 0))
+
+        enc2 = tk.Frame(opt, bg="white")
+        enc2.grid(row=row + 2, column=0, columnspan=4, sticky="w", pady=2)
+        tk.Label(enc2, text="Codec", font=(ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
+        self.codec_box = ttk.Combobox(enc2, textvariable=self.v_codec, state="readonly",
+                                      values=("H.264", "H.265"), width=7, font=(ui, 11))
+        self.codec_box.pack(side=tk.LEFT, padx=(6, 16))
+        tk.Label(enc2, text="Preset", font=(ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
+        self.preset_box = ttk.Combobox(enc2, textvariable=self.v_preset, state="readonly",
+                                       values=("default", *video_cleanup.PRESETS), width=10,
+                                       font=(ui, 11))
+        self.preset_box.pack(side=tk.LEFT, padx=(6, 16))
+        self.cb_quality = ttk.Checkbutton(enc2, text="Quality (CRF)", variable=self.v_quality_on)
+        self.cb_quality.pack(side=tk.LEFT, padx=(0, 6))
+        self.quality_entry = ttk.Entry(enc2, textvariable=self.v_quality, width=5,
+                                       font=(ui, 11))
+        self.quality_entry.pack(side=tk.LEFT)
+        tk.Label(enc2, text="0-51, lower = better, bigger", font=(ui, 10), fg=MUTED,
+                 bg="white").pack(side=tk.LEFT, padx=(8, 0))
+        if dvd:
+            disc = tk.Frame(opt, bg="white")
+            disc.grid(row=row + 3, column=0, columnspan=4, sticky="w", pady=2)
+            tk.Label(disc, text="Audio", font=(ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
+            ttk.Combobox(disc, textvariable=self.v_audio, state="readonly", width=11,
+                         font=(ui, 11),
+                         values=["All tracks"] + [f"Track {k}" for k in range(1, 10)]
+                         ).pack(side=tk.LEFT, padx=(6, 16))
+            tk.Label(disc, text="Deinterlace", font=(ui, 11), fg=TEXT, bg="white").pack(
+                side=tk.LEFT)
+            ttk.Combobox(disc, textvariable=self.v_deint, state="readonly", width=8,
+                         font=(ui, 11), values=("Auto", "Always", "Off")
+                         ).pack(side=tk.LEFT, padx=(6, 0))
+
+        for var in (self.v_start_on, self.v_end_on, self.v_crop_on, self.v_quality_on,
+                    self.v_auto, self.v_scale_on):
+            var.trace_add("write", lambda *_: self.sync())
+        self.sync()
+
+    def seconds_row(self, parent, row, label, on_var, text_var):
+        ttk.Checkbutton(parent, text=label, variable=on_var).grid(
+            row=row, column=0, sticky="w", pady=2)
+        entry = ttk.Entry(parent, textvariable=text_var, width=6, font=(self.app.ui, 11))
+        entry.grid(row=row, column=1, sticky="w", pady=2, padx=(0, 8))
+        tk.Label(parent, text="seconds (cut at the nearest keyframe)", font=(self.app.ui, 10),
+                 fg=MUTED, bg="white").grid(row=row, column=2, columnspan=2, sticky="w")
+        return entry
+
+    def sync(self):
+        """Grey out the entry fields whose box is not ticked."""
+        if not self.dvd:
+            self.start_entry.configure(state="normal" if self.v_start_on.get() else "disabled")
+            self.end_entry.configure(state="normal" if self.v_end_on.get() else "disabled")
+        self.quality_entry.configure(state="normal" if self.v_quality_on.get() else "disabled")
+        manual = self.v_crop_on.get() and not self.v_auto.get()
+        for entry in self.crop_entries:
+            entry.configure(state="normal" if manual else "disabled")
+        self.scale_entry.configure(state="normal" if self.v_scale_on.get() else "disabled")
+
+    def apply_capabilities(self, exact, hevc):
+        """Disable what this ffmpeg can't do (re-encoding needs the libx264 encoder)."""
+        if not exact:
+            self.v_keyframe.set(True)
+            for w in (self.cb_keyframe, self.cb_crop, self.cb_auto, self.btn_preview,
+                      self.cb_reencode, self.cb_scale, self.cb_quality, self.codec_box,
+                      self.preset_box):
+                if w is not None:
+                    w.configure(state="disabled")
+        elif not hevc:
+            self.v_codec.set("H.264")
+            self.codec_box.configure(values=("H.264",), state="disabled")
+
+    def load(self, opts):
+        """Show the settings of an Options object."""
+        self.v_remove_ads.set(opts.remove_ads)
+        self.v_keyframe.set(not opts.exact)
+        self.v_start_on.set(opts.skip_start > 0)
+        if opts.skip_start > 0:
+            self.v_start.set(f"{opts.skip_start:g}")
+        self.v_end_on.set(opts.skip_end > 0)
+        if opts.skip_end > 0:
+            self.v_end.set(f"{opts.skip_end:g}")
+        self.v_subs.set(opts.subtitles)
+        self.v_reencode.set(opts.reencode)
+        self.v_quality_on.set(opts.quality is not None)
+        if opts.quality is not None:
+            self.v_quality.set(str(opts.quality))
+        self.v_codec.set("H.265" if opts.codec == "h265" else "H.264")
+        self.v_preset.set(opts.preset or "default")
+        self.v_scale_on.set(opts.max_height > 0)
+        if opts.max_height > 0:
+            self.v_maxh.set(str(opts.max_height))
+        self.v_auto.set(opts.auto_crop)
+        self.v_crop_on.set(opts.crop_active or opts.auto_crop)
+        for side in SIDES:
+            self.v_crop[side].set(str(getattr(opts, f"crop_{side}")))
+        self.v_deint.set(opts.deinterlace.capitalize())
+        self.v_audio.set(f"Track {opts.dvd_audio}" if opts.dvd_audio else "All tracks")
+        self.sync()
+
+    def options(self, base=None, parent=None):
+        """Options from the panel, or None (after telling the user) if a value is invalid.
+        base: an Options whose other fields (such as the output name) are kept."""
+        parent = parent or self.app.root
+
+        def bad(title, text):
+            messagebox.showerror(title, text, parent=parent)
+        secs = []
+        for on, var, name in ((self.v_start_on, self.v_start, "start"),
+                              (self.v_end_on, self.v_end, "end")):
+            if self.dvd or not on.get():
+                secs.append(0.0)
+                continue
+            try:
+                value = float(var.get())
+                if value <= 0:
+                    raise ValueError
+            except ValueError:
+                bad("Invalid seconds",
+                    f"Enter a number of seconds greater than 0 for skip {name}.")
+                return None
+            secs.append(value)
+        crop = dict.fromkeys(SIDES, 0)
+        if self.v_crop_on.get() and not self.v_auto.get():
+            try:
+                for side in SIDES:
+                    crop[side] = int(self.v_crop[side].get().strip() or "0")
+                    if crop[side] < 0:
+                        raise ValueError
+                if not any(crop.values()):
+                    raise ValueError
+            except ValueError:
+                bad("Invalid crop", "Enter whole numbers of pixels (0 or more) "
+                    "for the crop sides, at least one above 0, or untick Crop.")
+                return None
+        quality = None
+        if self.v_quality_on.get():
+            try:
+                quality = int(self.v_quality.get().strip())
+                if not 0 <= quality <= 51:
+                    raise ValueError
+            except ValueError:
+                bad("Invalid quality", "Quality (CRF) is a whole number from 0 to 51.")
+                return None
+        max_height = 0
+        if self.v_scale_on.get():
+            try:
+                max_height = int(self.v_maxh.get().strip())
+                if max_height < 16:
+                    raise ValueError
+            except ValueError:
+                bad("Invalid height", "Max height is a whole number of pixels (16 or more).")
+                return None
+        preset = self.v_preset.get()
+        fields = dict(
+            skip_start=secs[0], skip_end=secs[1], quality=quality,
+            preset=None if preset == "default" else preset,
+            codec="h265" if self.v_codec.get() == "H.265" else "h264",
+            max_height=max_height, auto_crop=self.v_auto.get(),
+            **{f"crop_{side}": crop[side] for side in SIDES})
+        if self.dvd:
+            fields.update(deinterlace=self.v_deint.get().lower(),
+                          dvd_audio=0 if self.v_audio.get() == "All tracks"
+                          else int(self.v_audio.get().split()[-1]))
+        else:
+            fields.update(remove_ads=self.v_remove_ads.get(), exact=not self.v_keyframe.get(),
+                          subtitles=self.v_subs.get(), reencode=self.v_reencode.get())
+        return replace(base, **fields) if base else video_cleanup.Options(**fields)
+
+
+class JobDialog:
+    """The options of one waiting job: the same ones as the main window, plus the name of the
+    output file. They can change until the job starts; a job that is already running or
+    finished can't be changed."""
+
+    def __init__(self, app, iid):
+        self.app, self.iid = app, iid
+        self.item = app.items[iid]
+        dvd = bool(self.item.get("title"))
+        ui = app.ui
+        self.win = win = tk.Toplevel(app.root)
+        win.title("Job options")
+        win.configure(bg="white")
+        win.transient(app.root)
+        main = tk.Frame(win, bg="white")
+        main.pack(fill=tk.BOTH, expand=True, padx=15, pady=(10, 15))
+        head = tk.Frame(main, bg="white")
+        head.pack(fill=tk.X, pady=(0, 6))
+        title = app.tree.set(iid, "file")
+        tk.Label(head, text=title if len(title) < 56 else title[:53] + "…", font=(ui, 14),
+                 fg=PRIMARY, bg="white", anchor="w").pack(side=tk.LEFT)
+        app.button(head, "Close", win.destroy, primary=False).pack(side=tk.RIGHT)
+        foot = tk.Frame(main, bg="white")
+        foot.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+        app.button(foot, "Save changes", self.save).pack(side=tk.RIGHT)
+        app.button(foot, "Use the main window's options", self.use_main,
+                   primary=False).pack(side=tk.RIGHT, padx=8)
+
+        outer, box = app.section(main, "Options for this job")
+        outer.pack(fill=tk.X, pady=(0, 8))
+        self.panel = OptionsPanel(app, box, dvd=dvd, on_preview=None if dvd else self.preview)
+        self.panel.frame.pack(fill=tk.X, padx=12, pady=8)
+        self.panel.load(self.item["opts"])
+        self.panel.apply_capabilities(**app.caps)
+
+        outer, box = app.section(main, "Output file name")
+        outer.pack(fill=tk.X)
+        row = tk.Frame(box, bg="white")
+        row.pack(fill=tk.X, padx=12, pady=(8, 0))
+        self.v_name = tk.StringVar(value=self.item["opts"].output_name)
+        entry = ttk.Entry(row, textvariable=self.v_name, font=(ui, 11))
+        entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(row, text=".mp4", font=(ui, 11), fg=MUTED, bg="white").pack(side=tk.LEFT,
+                                                                           padx=(4, 0))
+        self.msg = tk.Label(box, text="", font=(ui, 10), fg=RED, bg="white", anchor="w")
+        self.msg.pack(fill=tk.X, padx=12, pady=(3, 0))
+        if dvd:
+            example = f"{video_cleanup.dvd_name(self.item['src'])} - title {self.item['title']:02d}.mp4"
+        else:
+            example = f"{Path(self.item['src']).stem} (no ads).mp4"
+        tk.Label(box, text=f"Leave it empty for the automatic name, such as “{example}”. An "
+                 "existing file is never overwritten; a number is added instead.",
+                 font=(ui, 9), fg=MUTED, bg="white", anchor="w", wraplength=640,
+                 justify="left").pack(fill=tk.X, padx=12, pady=(0, 8))
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.update_idletasks()
+        win.minsize(win.winfo_reqwidth(), win.winfo_reqheight())
+
+    def preview(self):
+        try:
+            CropPreview(self.app, self.item["src"], panel=self.panel)
+        except video_cleanup.ProcessingError as e:
+            messagebox.showerror("Preview failed", str(e), parent=self.win)
+
+    def use_main(self):
+        """Copy the main window's current options into this job (its name stays)."""
+        opts = self.app.panel.options(base=self.item["opts"], parent=self.win)
+        if opts is not None:
+            self.panel.load(opts)
+
+    def save(self):
+        app, iid = self.app, self.iid
+        if iid not in app.items or not app.tree.exists(iid):
+            self.win.destroy()
+            return
+        if not app.is_pending(iid):                 # the batch may have reached it meanwhile
+            messagebox.showinfo("Job options", "This job has already started and can no "
+                                "longer be changed.", parent=self.win)
+            return
+        opts = self.panel.options(base=self.item["opts"], parent=self.win)
+        if opts is None:
+            return
+        try:
+            name = video_cleanup.clean_output_name(self.v_name.get())
+        except ValueError as e:
+            self.msg.configure(text=str(e))
+            return
+        app.set_job_options(iid, replace(opts, output_name=name))
+        self.win.destroy()
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -259,31 +602,15 @@ class App:
         self.items = {}                      # tree iid -> {"src", "rel", "opts"}
         self.q = queue.Queue()
         self.running = False
+        self.job_dialog = None
         self.stop_event = threading.Event()
         self.quit_when_done = False
         self.counts = {"done": 0, "skipped": 0, "failed": 0}
         self.batch_size = 0
 
-        self.v_remove_ads = tk.BooleanVar(value=True)
-        self.v_keyframe = tk.BooleanVar(value=False)
-        self.v_start_on = tk.BooleanVar(value=False)
-        self.v_end_on = tk.BooleanVar(value=False)
-        self.v_start = tk.StringVar(value=self.settings["skip_start"])
-        self.v_end = tk.StringVar(value=self.settings["skip_end"])
-        self.v_reencode = tk.BooleanVar(value=False)
-        self.v_quality_on = tk.BooleanVar(value=False)
-        self.v_quality = tk.StringVar(value=self.settings["quality"])
-        self.v_codec = tk.StringVar(value=self.settings["codec"])
-        self.v_preset = tk.StringVar(value=self.settings["preset"])
-        self.v_scale_on = tk.BooleanVar(value=False)
-        self.v_maxh = tk.StringVar(value=self.settings["max_height"])
-        self.v_auto = tk.BooleanVar(value=False)
-        self.v_crop_on = tk.BooleanVar(value=False)
-        self.v_crop = {side: tk.StringVar(value=self.settings[f"crop_{side}"]) for side in SIDES}
         self.v_chime = tk.BooleanVar(value=bool(self.settings["chime"]))
         self.v_quit_after = tk.BooleanVar(value=bool(self.settings["quit_after"]))
-        self.v_subs = tk.BooleanVar(value=False)
-        self.v_recursive = tk.BooleanVar(value=False)
+        self.caps = {"exact": True, "hevc": True}      # what this ffmpeg can encode
         self.v_output = tk.StringVar(value=self.settings["output_dir"])
         self.v_summary = tk.StringVar(value="Add files or folders to build a batch.")
         self.v_path = tk.StringVar(value="")
@@ -372,70 +699,8 @@ class App:
         # -- options ----------------------------------------------------------
         outer, box = self.section(main, "Options for the items you add next")
         outer.pack(fill=tk.X, pady=(0, 10))
-        opt = tk.Frame(box, bg="white")
-        opt.pack(fill=tk.X, padx=12, pady=8)
-        ttk.Checkbutton(opt, text="Remove ads (the advertisement chapters)",
-                        variable=self.v_remove_ads).grid(
-            row=0, column=0, columnspan=4, sticky="w", pady=2)
-        self.cb_keyframe = ttk.Checkbutton(
-            opt, text="Keyframe cuts only (no re-encoding; a little ad may remain)",
-            variable=self.v_keyframe)
-        self.cb_keyframe.grid(row=1, column=0, columnspan=4, sticky="w", pady=2)
-        self.start_entry = self.seconds_row(opt, 2, "Skip start", self.v_start_on, self.v_start)
-        self.end_entry = self.seconds_row(opt, 3, "Skip end", self.v_end_on, self.v_end)
-        ttk.Checkbutton(opt, text="Include subtitles", variable=self.v_subs).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=2)
-        ttk.Checkbutton(opt, text="Include subfolders (for folders)",
-                        variable=self.v_recursive).grid(
-            row=4, column=2, columnspan=2, sticky="w", pady=2)
-        opt.columnconfigure(3, weight=1)        # extra width goes to the last column
-        crop = tk.Frame(opt, bg="white")
-        crop.grid(row=5, column=0, columnspan=4, sticky="w", pady=2)
-        self.cb_crop = ttk.Checkbutton(crop, text="Crop (pixels)", variable=self.v_crop_on)
-        self.cb_crop.pack(side=tk.LEFT, padx=(0, 8))
-        self.crop_entries = []
-        for side in SIDES:
-            tk.Label(crop, text=side.capitalize(), font=(self.ui, 10), fg=MUTED,
-                     bg="white").pack(side=tk.LEFT, padx=(6, 3))
-            entry = ttk.Entry(crop, textvariable=self.v_crop[side], width=5, font=(self.ui, 11))
-            entry.pack(side=tk.LEFT)
-            self.crop_entries.append(entry)
-        self.cb_auto = ttk.Checkbutton(crop, text="Auto-detect", variable=self.v_auto)
-        self.cb_auto.pack(side=tk.LEFT, padx=(14, 8))
-        self.btn_preview = self.button(crop, "Preview…", self.open_preview, primary=False)
-        self.btn_preview.configure(padx=10, pady=2)
-        self.btn_preview.pack(side=tk.LEFT)
-
-        enc = tk.Frame(opt, bg="white")
-        enc.grid(row=6, column=0, columnspan=4, sticky="w", pady=2)
-        self.cb_reencode = ttk.Checkbutton(enc, text="Re-encode the whole video",
-                                           variable=self.v_reencode)
-        self.cb_reencode.pack(side=tk.LEFT, padx=(0, 14))
-        self.cb_scale = ttk.Checkbutton(enc, text="Max height", variable=self.v_scale_on)
-        self.cb_scale.pack(side=tk.LEFT, padx=(0, 6))
-        self.scale_entry = ttk.Entry(enc, textvariable=self.v_maxh, width=6, font=(self.ui, 11))
-        self.scale_entry.pack(side=tk.LEFT)
-        tk.Label(enc, text="pixels. Crop, scale and H.265 all re-encode the whole video (slow)",
-                 font=(self.ui, 10), fg=MUTED, bg="white").pack(side=tk.LEFT, padx=(8, 0))
-
-        enc2 = tk.Frame(opt, bg="white")
-        enc2.grid(row=7, column=0, columnspan=4, sticky="w", pady=2)
-        tk.Label(enc2, text="Codec", font=(self.ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
-        self.codec_box = ttk.Combobox(enc2, textvariable=self.v_codec, state="readonly",
-                                      values=("H.264", "H.265"), width=7, font=(self.ui, 11))
-        self.codec_box.pack(side=tk.LEFT, padx=(6, 16))
-        tk.Label(enc2, text="Preset", font=(self.ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
-        self.preset_box = ttk.Combobox(enc2, textvariable=self.v_preset, state="readonly",
-                                       values=("default", *video_cleanup.PRESETS), width=10,
-                                       font=(self.ui, 11))
-        self.preset_box.pack(side=tk.LEFT, padx=(6, 16))
-        self.cb_quality = ttk.Checkbutton(enc2, text="Quality (CRF)", variable=self.v_quality_on)
-        self.cb_quality.pack(side=tk.LEFT, padx=(0, 6))
-        self.quality_entry = ttk.Entry(enc2, textvariable=self.v_quality, width=5,
-                                       font=(self.ui, 11))
-        self.quality_entry.pack(side=tk.LEFT)
-        tk.Label(enc2, text="0-51, lower = better, bigger", font=(self.ui, 10), fg=MUTED,
-                 bg="white").pack(side=tk.LEFT, padx=(8, 0))
+        self.panel = OptionsPanel(self, box, show_recursive=True, on_preview=self.open_preview)
+        self.panel.frame.pack(fill=tk.X, padx=12, pady=8)
 
         # -- toolbar ----------------------------------------------------------
         bar = tk.Frame(main, bg="white")
@@ -450,9 +715,6 @@ class App:
         self.btn_clear.pack(side=tk.RIGHT)
         self.btn_remove = self.button(bar, "Remove selected", self.remove_selected, primary=False)
         self.btn_remove.pack(side=tk.RIGHT, padx=(0, 10))
-        self.btn_name = self.button(bar, "Output name…", self.edit_name, primary=False)
-        self.btn_name.configure(state="disabled")
-        self.btn_name.pack(side=tk.RIGHT, padx=(0, 10))
 
         # -- batch list -------------------------------------------------------
         wrap = tk.Frame(main, bg="white", highlightthickness=1, highlightbackground=BORDER)
@@ -473,7 +735,7 @@ class App:
                                     text="No files yet.\nUse “Add files…”, “Add folder…” or “Add DVD…”.")
         self.empty_label.place(relx=0.5, rely=0.55, anchor="center")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
-        self.tree.bind("<Double-1>", self.on_double_click)
+        self.tree.bind("<ButtonRelease-1>", self.row_clicked)
         tk.Label(main, textvariable=self.v_path, font=(self.mono, 9), fg=MUTED, bg="white",
                  anchor="w").pack(fill=tk.X, pady=(3, 0))
 
@@ -532,28 +794,6 @@ class App:
         self.log.tag_configure("file", foreground=NAVY, font=(self.mono, 10))
         self.log.tag_configure("detail", foreground=MUTED)
 
-        for var in (self.v_start_on, self.v_end_on, self.v_crop_on, self.v_quality_on,
-                    self.v_auto, self.v_scale_on):
-            var.trace_add("write", lambda *_: self.sync_entries())
-        self.sync_entries()
-
-    def seconds_row(self, parent, row, label, on_var, text_var):
-        ttk.Checkbutton(parent, text=label, variable=on_var).grid(
-            row=row, column=0, sticky="w", pady=2)
-        entry = ttk.Entry(parent, textvariable=text_var, width=6, font=(self.ui, 11))
-        entry.grid(row=row, column=1, sticky="w", pady=2, padx=(0, 8))
-        tk.Label(parent, text="seconds (cut at the nearest keyframe)", font=(self.ui, 10),
-                 fg=MUTED, bg="white").grid(row=row, column=2, columnspan=2, sticky="w")
-        return entry
-
-    def sync_entries(self):
-        self.start_entry.configure(state="normal" if self.v_start_on.get() else "disabled")
-        self.end_entry.configure(state="normal" if self.v_end_on.get() else "disabled")
-        self.quality_entry.configure(state="normal" if self.v_quality_on.get() else "disabled")
-        manual = self.v_crop_on.get() and not self.v_auto.get()
-        for entry in self.crop_entries:
-            entry.configure(state="normal" if manual else "disabled")
-        self.scale_entry.configure(state="normal" if self.v_scale_on.get() else "disabled")
 
     def check_tools(self):
         try:
@@ -566,33 +806,29 @@ class App:
             video_cleanup.check_dependencies(exact=True)
         except video_cleanup.DependencyError as e:
             messagebox.showwarning("Exact cuts unavailable", str(e))
-            self.v_keyframe.set(True)
-            self.cb_keyframe.configure(state="disabled")
-            for w in (self.cb_crop, self.cb_auto, self.btn_preview, self.cb_reencode,
-                      self.cb_scale, self.cb_quality, self.codec_box, self.preset_box):
-                w.configure(state="disabled")             # re-encoding needs the same encoder
-            return
-        try:
-            video_cleanup.check_dependencies(exact=False, hevc=True)
-        except video_cleanup.DependencyError as e:
-            messagebox.showwarning("H.265 unavailable", str(e))
-            self.v_codec.set("H.264")
-            self.codec_box.configure(values=("H.264",), state="disabled")
+            self.caps["exact"] = False               # re-encoding needs the same encoder
+        else:
+            try:
+                video_cleanup.check_dependencies(exact=False, hevc=True)
+            except video_cleanup.DependencyError as e:
+                messagebox.showwarning("H.265 unavailable", str(e))
+                self.caps["hevc"] = False
+        self.panel.apply_capabilities(**self.caps)
 
     # ------------------------------------------------------------ settings / log
 
     def save_settings(self):
         self.settings["output_dir"] = self.v_output.get().strip()
-        self.settings["skip_start"] = self.v_start.get().strip() or DEFAULTS["skip_start"]
-        self.settings["skip_end"] = self.v_end.get().strip() or DEFAULTS["skip_end"]
-        self.settings["quality"] = self.v_quality.get().strip() or DEFAULTS["quality"]
+        self.settings["skip_start"] = self.panel.v_start.get().strip() or DEFAULTS["skip_start"]
+        self.settings["skip_end"] = self.panel.v_end.get().strip() or DEFAULTS["skip_end"]
+        self.settings["quality"] = self.panel.v_quality.get().strip() or DEFAULTS["quality"]
         self.settings["chime"] = bool(self.v_chime.get())
         self.settings["quit_after"] = bool(self.v_quit_after.get())
-        self.settings["codec"] = self.v_codec.get()
-        self.settings["preset"] = self.v_preset.get()
-        self.settings["max_height"] = self.v_maxh.get().strip() or DEFAULTS["max_height"]
+        self.settings["codec"] = self.panel.v_codec.get()
+        self.settings["preset"] = self.panel.v_preset.get()
+        self.settings["max_height"] = self.panel.v_maxh.get().strip() or DEFAULTS["max_height"]
         for side in SIDES:
-            self.settings[f"crop_{side}"] = self.v_crop[side].get().strip() or "0"
+            self.settings[f"crop_{side}"] = self.panel.v_crop[side].get().strip() or "0"
         try:
             SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
             SETTINGS_FILE.write_text(json.dumps(self.settings, indent=2))
@@ -628,63 +864,8 @@ class App:
     # ------------------------------------------------------------ building the batch
 
     def current_options(self):
-        """Options snapshot from the panel, or None (after telling the user) if invalid."""
-        secs = []
-        for on, var, name in ((self.v_start_on, self.v_start, "start"),
-                              (self.v_end_on, self.v_end, "end")):
-            if not on.get():
-                secs.append(0.0)
-                continue
-            try:
-                value = float(var.get())
-                if value <= 0:
-                    raise ValueError
-            except ValueError:
-                messagebox.showerror("Invalid seconds",
-                                     f"Enter a number of seconds greater than 0 for skip {name}.")
-                return None
-            secs.append(value)
-        crop = dict.fromkeys(SIDES, 0)
-        if self.v_crop_on.get() and not self.v_auto.get():
-            try:
-                for side in SIDES:
-                    crop[side] = int(self.v_crop[side].get().strip() or "0")
-                    if crop[side] < 0:
-                        raise ValueError
-                if not any(crop.values()):
-                    raise ValueError
-            except ValueError:
-                messagebox.showerror("Invalid crop", "Enter whole numbers of pixels (0 or more) "
-                                     "for the crop sides, at least one above 0, or untick Crop.")
-                return None
-        quality = None
-        if self.v_quality_on.get():
-            try:
-                quality = int(self.v_quality.get().strip())
-                if not 0 <= quality <= 51:
-                    raise ValueError
-            except ValueError:
-                messagebox.showerror("Invalid quality",
-                                     "Quality (CRF) is a whole number from 0 to 51.")
-                return None
-        max_height = 0
-        if self.v_scale_on.get():
-            try:
-                max_height = int(self.v_maxh.get().strip())
-                if max_height < 16:
-                    raise ValueError
-            except ValueError:
-                messagebox.showerror("Invalid height",
-                                     "Max height is a whole number of pixels (16 or more).")
-                return None
-        preset = self.v_preset.get()
-        return video_cleanup.Options(
-            remove_ads=self.v_remove_ads.get(), exact=not self.v_keyframe.get(), skip_start=secs[0], skip_end=secs[1],
-            subtitles=self.v_subs.get(), reencode=self.v_reencode.get(), quality=quality,
-            preset=None if preset == "default" else preset,
-            codec="h265" if self.v_codec.get() == "H.265" else "h264",
-            max_height=max_height, auto_crop=self.v_auto.get(),
-            **{f"crop_{side}": crop[side] for side in SIDES})
+        """Options snapshot from the main panel, or None (after telling the user) if invalid."""
+        return self.panel.options()
 
     @staticmethod
     def describe(opts, recursive):
@@ -779,7 +960,7 @@ class App:
         opts = self.current_options()
         if opts is None:
             return
-        recursive = self.v_recursive.get()
+        recursive = self.panel.v_recursive.get()
         found = video_cleanup.gather_inputs(paths, recursive)
         if not found:
             messagebox.showinfo("Nothing to add", "No video files were found there.")
@@ -915,36 +1096,37 @@ class App:
 
     NAME_MARK = "; name: "
 
-    def on_double_click(self, event):
-        if self.tree.identify_region(event.x, event.y) == "cell":
-            self.edit_name()
-
-    def edit_name(self):
-        """Choose the output file name of the selected waiting item."""
-        sel = self.tree.selection()
-        if self.running or len(sel) != 1 or sel[0] not in self.items \
-                or not self.is_pending(sel[0]):
+    def row_clicked(self, event):
+        """A click on a waiting row opens its options (Shift or Ctrl-click only selects)."""
+        if event.state & 0x5:
             return
-        iid = sel[0]
-        item = self.items[iid]
-        NameDialog(self, item, lambda name: self.set_name(iid, name))
+        iid = self.tree.identify_row(event.y)
+        if not iid or iid not in self.items or not self.is_pending(iid):
+            return
+        if self.job_dialog is not None and self.job_dialog.win.winfo_exists():
+            self.job_dialog.win.destroy()
+        self.job_dialog = JobDialog(self, iid)
 
-    def set_name(self, iid, name):
+    def set_job_options(self, iid, opts):
+        """Store new options for a waiting item and show them in its row."""
         item = self.items[iid]
-        item["opts"] = replace(item["opts"], output_name=name)
-        base = self.tree.set(iid, "options").split(self.NAME_MARK)[0]
-        self.tree.set(iid, "options", base + (f"{self.NAME_MARK}{name}.mp4" if name else ""))
+        item["opts"] = opts
+        old = self.tree.set(iid, "options")
+        text = self.describe_dvd(opts) if item.get("title") else \
+            self.describe(opts, ", subfolders" in old)
+        if opts.output_name:
+            text += f"{self.NAME_MARK}{opts.output_name}.mp4"
+        self.tree.set(iid, "options", text)
         self.save_batch()
 
     def on_select(self, _event=None):
         sel = self.tree.selection()
-        self.btn_name.configure(state="normal" if len(sel) == 1 and not self.running
-                                and sel[0] in self.items and self.is_pending(sel[0])
-                                else "disabled")
         if len(sel) == 1 and sel[0] in self.items:
             self.v_path.set(str(self.items[sel[0]]["src"]))
         else:
-            self.v_path.set(f"{len(sel)} selected" if sel else "")
+            self.v_path.set(f"{len(sel)} selected" if sel else
+                            "Click a waiting row to change its options or its output name."
+                            if self.items else "")
 
     def initial_dir(self):
         d = self.settings["input_dir"]
@@ -1011,7 +1193,6 @@ class App:
                   self.btn_start, self.btn_browse, self.btn_beside):
             b.configure(state=idle)
         self.btn_stop.configure(state="normal" if running else "disabled")
-        self.on_select()
 
     def start(self):
         todo = [iid for iid in self.items if self.is_pending(iid)]
@@ -1139,67 +1320,6 @@ class App:
         self.root.destroy()
 
 
-class NameDialog:
-    """Asks for the output file name of one batch item; empty means the automatic name."""
-
-    def __init__(self, app, item, done):
-        self.app, self.done = app, done
-        ui = app.ui
-        if item.get("title"):
-            example = f"{video_cleanup.dvd_name(item['src'])} - title {item['title']:02d}.mp4"
-            shown = f"{video_cleanup.dvd_name(item['src'])}, title {item['title']}"
-        else:
-            example = f"{Path(item['src']).stem} (no ads).mp4"
-            shown = Path(item["src"]).name
-        self.win = win = tk.Toplevel(app.root)
-        win.title("Output name")
-        win.configure(bg="white")
-        win.transient(app.root)
-        win.resizable(False, False)
-        body = tk.Frame(win, bg="white")
-        body.pack(fill=tk.BOTH, expand=True, padx=15, pady=12)
-        tk.Label(body, text=shown, font=(ui, 11), fg=NAVY, bg="white", anchor="w").pack(fill=tk.X)
-        tk.Label(body, text="Save the result as", font=(ui, 11), fg=TEXT, bg="white",
-                 anchor="w").pack(fill=tk.X, pady=(8, 2))
-        self.v = tk.StringVar(value=item["opts"].output_name)
-        row = tk.Frame(body, bg="white")
-        row.pack(fill=tk.X)
-        self.entry = ttk.Entry(row, textvariable=self.v, width=48, font=(ui, 11))
-        self.entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        tk.Label(row, text=".mp4", font=(ui, 11), fg=MUTED, bg="white").pack(side=tk.LEFT,
-                                                                           padx=(4, 0))
-        self.msg = tk.Label(body, text="", font=(ui, 10), fg=RED, bg="white", anchor="w")
-        self.msg.pack(fill=tk.X, pady=(3, 0))
-        tk.Label(body, text=f"Leave it empty for the automatic name, such as “{example}”. "
-                 "An existing file is never overwritten; a number is added instead.",
-                 font=(ui, 9), fg=MUTED, bg="white", anchor="w", wraplength=460,
-                 justify="left").pack(fill=tk.X)
-        btns = tk.Frame(body, bg="white")
-        btns.pack(fill=tk.X, pady=(12, 0))
-        app.button(btns, "Save", self.save).pack(side=tk.LEFT)
-        app.button(btns, "Use the automatic name", self.automatic, primary=False
-                   ).pack(side=tk.LEFT, padx=10)
-        app.button(btns, "Cancel", win.destroy, primary=False).pack(side=tk.LEFT)
-        win.bind("<Return>", lambda _e: self.save())
-        win.bind("<Escape>", lambda _e: win.destroy())
-        self.entry.focus_set()
-        self.entry.select_range(0, tk.END)
-        win.grab_set()
-
-    def save(self):
-        try:
-            name = video_cleanup.clean_output_name(self.v.get())
-        except ValueError as e:
-            self.msg.configure(text=str(e))
-            return
-        self.win.destroy()
-        self.done(name)
-
-    def automatic(self):
-        self.win.destroy()
-        self.done("")
-
-
 class DvdPicker:
     """Lists the titles found on a disc; the chosen ones are added to the batch."""
 
@@ -1286,8 +1406,9 @@ class CropPreview:
 
     MAX_W = 760
 
-    def __init__(self, app, src):
+    def __init__(self, app, src, panel=None):
         self.app, self.src = app, Path(src)
+        self.panel = panel or app.panel        # the crop fields it fills in
         self.vinfo, self.duration, self.ranges = video_cleanup.describe_video(self.src)
         self.w0, self.h0 = int(self.vinfo["width"]), int(self.vinfo["height"])
         self.tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -1325,7 +1446,7 @@ class CropPreview:
         self.vars = {}
         for side in SIDES:
             try:
-                start = int(app.v_crop[side].get()) if app.v_crop_on.get() else 0
+                start = int(self.panel.v_crop[side].get()) if self.panel.v_crop_on.get() else 0
             except ValueError:
                 start = 0
             self.vars[side] = tk.StringVar(value=str(start))
@@ -1420,10 +1541,10 @@ class CropPreview:
                                  parent=self.win)
             return
         for side, v in zip(SIDES, vals):
-            self.app.v_crop[side].set(str(v))
-        self.app.v_crop_on.set(any(vals))
-        self.app.v_auto.set(False)
-        self.app.sync_entries()
+            self.panel.v_crop[side].set(str(v))
+        self.panel.v_crop_on.set(any(vals))
+        self.panel.v_auto.set(False)
+        self.panel.sync()
         self.close()
 
     def close(self):
