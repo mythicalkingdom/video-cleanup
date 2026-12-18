@@ -53,7 +53,7 @@ release; the workflow can also be started by hand from the Actions tab.
 Debian, Ubuntu and derivatives can install the `.deb` from the releases page:
 
 ```
-sudo apt install ./video-cleanup_1.3.0_all.deb
+sudo apt install ./video-cleanup_1.3.1_all.deb
 ```
 
 It pulls in Python 3, Tk and ffmpeg, adds a "Video Cleanup" menu entry, and installs two
@@ -225,6 +225,9 @@ DVD is always re-encoded to an MP4 (there are no ads to cut), named
   which is not included, and this program does not try to get around the protection. A
   physical drive was tried on Linux only.
 - A truncated or damaged image lists only the titles that can be read.
+- Many discs have half-second filler titles (ffmpeg calls them "padding cells"); they are listed
+  like any other, with a length of 0:00:00. Lengths come from the disc's own table, which can
+  be longer than what is really on it, so a title may convert to less than the length shown.
 
 ### Notes on the skip options
 
@@ -341,7 +344,7 @@ when it is missing. A workflow runs them on every push.
 
 The version is set in one place: `__version__` in `video_cleanup.py`. It is shown under the
 title in the window, printed by `video-cleanup-cli --version`, and used for the installer and
-the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.3.0`) and
+the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.3.1`) and
 push the tag. The release workflow builds the Windows exe and installer and the `.deb`, and
 fails if the tag and `__version__` differ.
 Also run `tools/build-deb.sh` to build the same `.deb` locally in `dist/`.

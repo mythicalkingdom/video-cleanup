@@ -527,6 +527,70 @@ class DvdHelpers(unittest.TestCase):
         self.assertEqual(vc.dvd_outdir(d / "My Disc.iso"), d)
         self.assertFalse(vc.is_drive(d / "My Disc.iso"))
 
+    def fake_ffprobe(self, behaviour):
+        """Replace vc._run with a fake ffprobe that answers for titles as `behaviour` says."""
+        calls = []
+
+        def fake(cmd, cwd=None, want_stderr=False, timeout=None):
+            if "-demuxers" in cmd:                      # the check that ffmpeg can read DVDs
+                return " D  dvdvideo         DVD-Video"
+            title = int(cmd[cmd.index("-title") + 1])
+            trim = "-trim" not in cmd
+            calls.append((title, trim, "-dts_delta_threshold" in cmd))
+            return behaviour(title, trim)
+        old, vc._run = vc._run, fake
+        self.addCleanup(setattr, vc, "_run", old)
+        return calls
+
+    @staticmethod
+    def answer(duration):
+        return json.dumps({"format": {"duration": str(duration)}, "chapters": [], "streams": [
+            {"codec_type": "video", "codec_name": "mpeg2video", "width": 720, "height": 480,
+             "r_frame_rate": "30000/1001"}]})
+
+    def test_a_padding_title_is_retried_without_trimming(self):
+        def behaviour(title, trim):
+            if title == 3:
+                raise vc.ProcessingError("Title 3 not found")
+            if title == 1 and trim:
+                raise vc.ProcessingError("ffprobe failed: Title 1, PGC 1 looks empty "
+                                         "(may consist of padding cells)")
+            return self.answer(0.5 if title == 1 else 1500)
+        calls = self.fake_ffprobe(behaviour)
+        titles = vc.dvd_scan("/dev/sr0")
+        self.assertEqual([(t["title"], t["trim"]) for t in titles], [(1, False), (2, True)])
+        self.assertEqual([c for c in calls if c[0] == 1], [(1, True, False), (1, False, False)])
+        # ffprobe must never be given the ffmpeg-only timestamp option
+        self.assertFalse(any(c[2] for c in calls))
+
+    def test_one_unreadable_title_does_not_end_the_scan(self):
+        def behaviour(title, trim):
+            if title == 4:
+                raise vc.ProcessingError("Title 4 not found")
+            if title == 1:
+                raise vc.ProcessingError("ffprobe failed: something else went wrong")
+            return self.answer(1500)
+        self.fake_ffprobe(behaviour)
+        titles = vc.dvd_scan("/dev/sr0")
+        self.assertEqual(len(titles), 3)
+        self.assertIn("error", titles[0])
+        self.assertEqual(vc.pick_titles(titles, "auto"), [2])
+
+    def test_a_disc_with_nothing_readable_says_why(self):
+        self.fake_ffprobe(lambda t, trim: (_ for _ in ()).throw(
+            vc.ProcessingError("ffprobe failed: Invalid data found")))
+        with self.assertRaises(vc.ProcessingError) as cm:
+            vc.dvd_scan("/dev/sr0")
+        self.assertIn("Invalid data found", str(cm.exception))
+        self.assertIn("libdvdcss", str(cm.exception))
+
+    def test_trim_option_in_the_input_arguments(self):
+        self.assertNotIn("-trim", vc.dvd_in_args("x.iso", 2))
+        args = vc.dvd_in_args("x.iso", 1, trim=False)
+        self.assertEqual(args[args.index("-trim") + 1], "0")
+        self.assertIn("-dts_delta_threshold", args)
+        self.assertNotIn("-dts_delta_threshold", vc.dvd_in_args("x.iso", 1, threshold=False))
+
     def test_optical_drives_returns_a_list(self):
         for dev, label, has_disc in vc.optical_drives():
             self.assertIsInstance(has_disc, bool)

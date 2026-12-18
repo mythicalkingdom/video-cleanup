@@ -49,7 +49,7 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-__version__ = "1.3.0"      # the one place the version is set; releases are tagged v<this>
+__version__ = "1.3.1"      # the one place the version is set; releases are tagged v<this>
 DEFAULT_PATTERN = r"^\s*ad(vert(isement|ising)?)?s?\s*$"
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv"}
 PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow",
@@ -949,8 +949,12 @@ def dvd_outdir(path):
     return Path.home() if is_drive(path) else dvd_root(path).parent
 
 
-def dvd_in_args(source, title):
-    return [*DVD_THRESHOLD, "-f", "dvdvideo", "-title", str(title)]
+def dvd_in_args(source, title, trim=True, threshold=True):
+    """ffmpeg input options for one title. trim=False keeps the padding cells that ffmpeg
+    normally drops, which a title made only of them needs before it can be opened.
+    threshold=False leaves out the ffmpeg-only timestamp option, for ffprobe."""
+    return [*(DVD_THRESHOLD if threshold else []), "-f", "dvdvideo",
+            *([] if trim else ["-trim", "0"]), "-title", str(title)]
 
 
 def check_dvd_support():
@@ -975,19 +979,30 @@ def _fraction(text, default=0.0):
 
 def dvd_title_info(source, title):
     """What the disc says about one title: duration, chapters, picture, audio, subtitles.
-    Raises ProcessingError (with "not found" in the text if the title doesn't exist)."""
-    data = json.loads(_run(
-        ["ffprobe", "-v", "error", "-f", "dvdvideo", "-title", str(title), "-show_entries",
-         "format=duration:chapter=start_time,end_time:stream=index,codec_type,codec_name,"
-         "width,height,r_frame_rate,sample_aspect_ratio,pix_fmt,channels:stream_tags=language",
-         "-of", "json", str(dvd_root(source))], timeout=90))
+    Raises ProcessingError (with "not found" in the text if the title doesn't exist).
+    "trim" is False for a title that only opens with the padding cells kept (ffmpeg says it
+    "looks empty": usually a half-second filler title, which is listed like any other)."""
+    def probe(trim):
+        return json.loads(_run(
+            ["ffprobe", "-v", "error", *dvd_in_args(source, title, trim, threshold=False),
+             "-show_entries", "format=duration:chapter=start_time,end_time:stream=index,codec_type,codec_name,"
+             "width,height,r_frame_rate,sample_aspect_ratio,pix_fmt,channels:stream_tags=language",
+             "-of", "json", str(dvd_root(source))], timeout=90))
+    trim = True
+    try:
+        data = probe(True)
+    except ProcessingError as e:
+        if "looks empty" not in str(e):
+            raise
+        trim = False
+        data = probe(False)
     streams = data.get("streams", [])
     video = next((x for x in streams if x.get("codec_type") == "video"), None)
     if not video:
         raise ProcessingError(f"title {title} has no video")
     lang = lambda x: x.get("tags", {}).get("language", "und")
     return {
-        "title": title,
+        "title": title, "trim": trim,
         "duration": float(data["format"]["duration"]),
         "chapters": [(float(c["start_time"]), float(c["end_time"]))
                      for c in data.get("chapters", [])],
@@ -1015,14 +1030,17 @@ def dvd_scan(source, progress=None, stop=None):
         try:
             titles.append(dvd_title_info(source, n))
         except ProcessingError as e:
-            if "not found" in str(e):
+            if f"Title {n} not found" in str(e):
                 break
-            if n == 1 and not titles:
-                raise ProcessingError(
-                    f"can't read this DVD: {e}\nA copy-protected disc needs libdvdcss.")
             titles.append({"title": n, "error": str(e).splitlines()[-1]})
         except subprocess.TimeoutExpired:
             titles.append({"title": n, "error": "timed out"})
+        if n >= 5 and not any("error" not in t for t in titles):
+            break                                 # nothing readable: not worth going on
+    if titles and not any("error" not in t for t in titles):
+        raise ProcessingError(
+            "can't read any title on this DVD. The last problem was:\n" + titles[-1]["error"]
+            + "\nA copy-protected disc also needs libdvdcss.")
     return titles
 
 
@@ -1063,7 +1081,7 @@ def process_dvd(source, title, outdir, opts, log=print, progress=None):
             "not used (DVD subtitles are pictures)")
     vinfo = {"width": v["width"], "height": v["height"], "pix_fmt": v["pix_fmt"],
              "codec_name": v["codec_name"]}
-    in_args = dvd_in_args(source, title)
+    in_args = dvd_in_args(source, title, info.get("trim", True))
 
     # a still every few seconds (an audio book, say) rather than moving pictures?
     stills = False
