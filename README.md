@@ -301,8 +301,17 @@ python3 video_cleanup_gui.py
    values in (the name stays). A job can change until it starts; a running or finished one can't.
 3. Optionally choose an **output folder**. Leave it empty to save next to the originals.
 4. Click **Start**. The batch runs in a background thread; each row shows Running, Done,
-   Skipped or Failed, with a progress bar and a log underneath. **Stop after current
-   file** finishes the file in progress and cancels the rest.
+   Skipped or Failed, with a progress bar and a log underneath. Once a few percent
+   are done, the line beside the buttons shows a rough **time left** for the whole batch. It
+   is a guess from the size of the files and the speed so far, so it moves around, most when
+   copy-only files and slow re-encodes are mixed. **Stop after current file** finishes the
+   file in progress and cancels the rest. **Stop now** (after a confirmation) ends ffmpeg
+   at once, throws away the half-made file and leaves everything not finished in the list
+   as Cancelled, ready for the next Start.
+   Before each file the program checks there is room for the result and for the temporary
+   pieces (about the size of the source for cuts, and 60% of it for a re-encode; a DVD title
+   is estimated from its length). A file that won't fit fails at once with a message saying
+   how much is needed and how much is free, and the batch goes on.
 5. To leave it running unattended, tick **Play a chime** and/or **Quit the program** under
    the Start button. They belong to the program, not to the items in the batch, and you
    can tick them while it runs. The chime plays when the batch ends (a short two-note sound

@@ -6,6 +6,7 @@ The tests make their own small test videos with ffmpeg (about 20 seconds of set-
 they need ffmpeg and ffprobe with libx264. Tests that need an optional encoder (H.265, VP9,
 FLAC) or one of the files in private_samples/ skip themselves when it is missing.
 """
+import dataclasses
 import json
 import os
 import re
@@ -759,6 +760,96 @@ class VideoWithoutSound(unittest.TestCase):
         self.assertEqual((kind, picture_sound(out)), ("done", [("video", "h264")]))
 
 
+class Cancelling(unittest.TestCase):
+    def tearDown(self):
+        vc.set_cancel(None)
+
+    def run_and_cancel(self, wait):
+        """Start a slow whole-video re-encode, cancel it after `wait` seconds."""
+        import threading
+        event, outdir = threading.Event(), Path(tempfile.mkdtemp(dir=WORK))
+        vc.set_cancel(event)
+        threading.Timer(wait, event.set).start()
+        start = time.time()
+        with self.assertRaises(vc.Cancelled):
+            vc.process(WORK / "base.mp4", outdir,
+                       vc.Options(reencode=True, preset="veryslow", quality=10,
+                                  output_name="never"), log=lambda m: None)
+        return time.time() - start, outdir
+
+    def test_stops_quickly_and_keeps_nothing(self):
+        took, outdir = self.run_and_cancel(1.5)
+        self.assertLess(took, 8)
+        self.assertEqual(list(outdir.iterdir()), [], "no partial file is left behind")
+
+    def test_cancelling_before_starting_does_nothing_at_all(self):
+        took, outdir = self.run_and_cancel(0)
+        self.assertLess(took, 3)
+        self.assertEqual(list(outdir.iterdir()), [])
+
+    def test_a_cancel_is_not_mistaken_for_a_hardware_failure(self):
+        real = vc.hardware_encoders
+        self.addCleanup(setattr, vc, "hardware_encoders", real)
+        vc.hardware_encoders = lambda: frozenset({"h264_nvenc"})
+        import threading
+        event = threading.Event()
+        vc.set_cancel(event)
+        threading.Timer(1.0, event.set).start()
+        lines = []
+        with self.assertRaises(vc.Cancelled):
+            vc.process(WORK / "base.mp4", Path(tempfile.mkdtemp(dir=WORK)),
+                       vc.Options(reencode=True, hardware="auto", preset="veryslow"),
+                       log=lines.append)
+        self.assertFalse([l for l in lines if "trying again" in l])
+
+    def test_off_by_default(self):
+        kind, _, _ = run(WORK / "base.mp4", vc.Options(output_name="plain"), WORK / "plain-out")
+        self.assertEqual(kind, "done")
+
+
+class DiskSpace(unittest.TestCase):
+    def fake_free(self, free):
+        real = shutil.disk_usage
+        self.addCleanup(setattr, shutil, "disk_usage", real)
+        shutil.disk_usage = lambda path: type("U", (), {"free": free})()
+
+    def test_sizes_read_well(self):
+        self.assertEqual(vc.human_size(1_400_000_000), "1.4 GB")
+        self.assertEqual(vc.human_size(850_000_000), "850 MB")
+        self.assertEqual(vc.human_size(12_000), "12 kB")
+
+    def test_enough_and_not_enough(self):
+        self.fake_free(10_000_000)
+        vc.check_space([(WORK, 5_000_000)])
+        with self.assertRaises(vc.ProcessingError) as cm:
+            vc.check_space([(WORK, 9_900_000)])
+        self.assertIn("not enough free space", str(cm.exception))
+        self.assertIn("10 MB free", str(cm.exception))
+
+    def test_the_same_drive_is_counted_once_together(self):
+        self.fake_free(10_000_000)
+        vc.check_space([(WORK, 4_000_000)])
+        with self.assertRaises(vc.ProcessingError):    # result + temp pieces on one drive
+            vc.check_space([(WORK, 6_000_000), (tempfile.gettempdir(), 6_000_000)])
+
+    def test_a_folder_that_does_not_exist_yet_uses_its_parent(self):
+        self.fake_free(1_000)
+        with self.assertRaises(vc.ProcessingError):
+            vc.check_space([(WORK / "new" / "deeper", 5_000_000)])
+
+    def test_a_file_is_refused_before_any_work(self):
+        self.fake_free(1_000)
+        with self.assertRaises(vc.ProcessingError) as cm:
+            run(WORK / "base.mp4", vc.Options(output_name="nospace"), WORK / "nospace-out")
+        self.assertIn("not enough free space", str(cm.exception))
+        self.assertFalse(list((WORK / "nospace-out").glob("*.mp4")))
+
+    def test_dry_run_does_not_check(self):
+        self.fake_free(1_000)
+        kind, _, _ = run(WORK / "base.mp4", vc.Options(dry_run=True))
+        self.assertEqual(kind, "planned")
+
+
 class JobDialogs(unittest.TestCase):
     """The window: click a waiting row, change its options and output name."""
 
@@ -908,6 +999,61 @@ class JobDialogs(unittest.TestCase):
         saved = self.g.load_settings()
         self.assertIs(saved["chime"], False)
         self.assertIs(saved["hardware"], False)
+
+    def test_time_left_appears_only_when_there_is_something_to_say(self):
+        app = self.app
+        app.counts, app.batch_size = {"done": 1, "skipped": 0, "failed": 0}, 4
+        app.weights = {self.a: 100, self.b: 100}
+        app.total_w, app.done_w, app.cur_frac = 400, 100, None
+        app.t0 = time.monotonic() - 5
+        self.assertEqual(app.working_text(), "Working… 1 of 4", "too early to guess")
+        app.t0 = time.monotonic() - 600                    # a quarter done in 10 minutes
+        self.assertIn("about 30 min left", app.working_text())
+        app.cur_frac = (self.a, 0.5)                       # half of the next file as well
+        self.assertIn("about 17 min left", app.working_text())
+
+    def test_time_left_wording(self):
+        t = self.g.App.time_left
+        self.assertEqual((t(20), t(95), t(3600), t(5460)),
+                         ("less than a minute", "about 2 min", "about 1 h 00 min", "about 1 h 31 min"))
+
+    def test_dvd_titles_remember_their_length_in_the_saved_batch(self):
+        iid = self.app.tree.insert("", "end", values=("Disc", "DVD", "Queued"))
+        self.app.items[iid] = {"src": Path("disc.iso"), "rel": Path("."), "title": 2,
+                               "duration": 1500.0, "opts": vc.Options()}
+        self.app.save_batch()
+        saved = json.loads(self.g.BATCH_FILE.read_text())["items"][-1]
+        self.assertEqual(saved["duration"], 1500.0)
+        self.assertEqual(self.g.App.weight(self.app.items[iid]), 1500.0 * 400_000)
+
+    def test_stop_now_discards_the_file_and_keeps_the_rest_waiting(self):
+        from tkinter import messagebox
+        real = messagebox.askyesno
+        self.addCleanup(setattr, messagebox, "askyesno", real)
+        messagebox.askyesno = lambda *a, **k: True
+        for iid in (self.a, self.b):
+            o = self.app.items[iid]["opts"]
+            self.app.items[iid]["opts"] = dataclasses.replace(
+                o, reencode=True, preset="veryslow", quality=10)
+        out = WORK / "gui-stop"
+        self.app.v_output.set(str(out))
+        self.app.start()
+        deadline = time.time() + 5
+        while time.time() < deadline and "%" not in self.app.tree.set(self.a, "status"):
+            self.root.update()
+            time.sleep(0.05)
+        self.app.cancel_now()
+        deadline = time.time() + 30
+        while self.app.running and time.time() < deadline:
+            self.root.update()
+            time.sleep(0.05)
+        self.assertFalse(self.app.running)
+        self.assertEqual([self.app.tree.set(i, "status") for i in (self.a, self.b)],
+                         ["Cancelled", "Cancelled"])
+        self.assertEqual(list(out.glob("*.mp4")), [], "nothing half-written is left")
+        self.assertTrue(all(self.app.is_pending(i) for i in (self.a, self.b)),
+                        "they can be started again")
+        self.assertEqual(str(self.app.btn_cancel.cget("state")), "disabled")
 
     def test_changes_survive_a_restart(self):
         dlg = self.click(self.a)

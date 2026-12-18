@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tkinter as tk
 import wave
 from dataclasses import asdict, fields, replace
@@ -622,6 +623,9 @@ class App:
         self.running = False
         self.job_dialog = None
         self.stop_event = threading.Event()
+        self.cancel_event = threading.Event()        # also stops the file being made
+        self.weights, self.cur_frac = {}, None
+        self.t0 = self.done_w = self.total_w = 0
         self.quit_when_done = False
         self.counts = {"done": 0, "skipped": 0, "failed": 0}
         self.batch_size = 0
@@ -738,7 +742,7 @@ class App:
         wrap = tk.Frame(main, bg="white", highlightthickness=1, highlightbackground=BORDER)
         wrap.pack(fill=tk.BOTH, expand=True)
         self.tree = ttk.Treeview(wrap, columns=("file", "options", "status"),
-                                 show="headings", selectmode="extended", height=6)
+                                 show="headings", selectmode="extended", height=4)
         for col, text, width in (("file", "File", 270), ("options", "Options", 300),
                                  ("status", "Status", 260)):
             self.tree.heading(col, text=text, anchor="w")
@@ -782,6 +786,9 @@ class App:
         self.btn_stop = self.button(run, "Stop after current file", self.stop, primary=False)
         self.btn_stop.configure(state="disabled")
         self.btn_stop.pack(side=tk.LEFT, padx=(10, 0))
+        self.btn_cancel = self.button(run, "Stop now", self.cancel_now, primary=False)
+        self.btn_cancel.configure(state="disabled")
+        self.btn_cancel.pack(side=tk.LEFT, padx=(10, 0))
         self.lbl_summary = tk.Label(run, textvariable=self.v_summary, font=(ui, 11),
                                     fg=PRIMARY, bg="white", anchor="w")
         self.lbl_summary.pack(side=tk.LEFT, padx=16)
@@ -800,7 +807,7 @@ class App:
         # -- log --------------------------------------------------------------
         outer, box = self.section(main, "Log", expand=True)
         outer.pack(fill=tk.BOTH, expand=True, pady=(12, 0))
-        self.log = tk.Text(box, height=7, wrap="word", state="disabled", bg="white",
+        self.log = tk.Text(box, height=5, wrap="word", state="disabled", bg="white",
                            fg=TEXT, relief=tk.FLAT, borderwidth=0, highlightthickness=0,
                            font=(self.mono, 10), padx=8, pady=6)
         self.log.pack(fill=tk.BOTH, expand=True)
@@ -953,7 +960,8 @@ class App:
             if status.startswith(("Done", "Skipped")):
                 continue
             entries.append({"src": str(item["src"]), "rel": str(item["rel"]),
-                            "title": item.get("title"), "name": self.tree.set(iid, "file"),
+                            "title": item.get("title"), "duration": item.get("duration"),
+                            "name": self.tree.set(iid, "file"),
                             "opts": asdict(item["opts"]),
                             "desc": self.tree.set(iid, "options"),
                             "status": status if status.startswith("Failed") else "Queued"})
@@ -991,6 +999,8 @@ class App:
                     e["status"] if failed else "Queued"), tags=("failed",) if failed else ())
                 self.items[iid] = {"src": src, "rel": Path(e.get("rel", ".")), "opts": opts,
                                    "title": title}
+                if e.get("duration"):
+                    self.items[iid]["duration"] = float(e["duration"])
                 restored += 1
             except (KeyError, TypeError, ValueError):
                 missing += 1
@@ -1094,7 +1104,7 @@ class App:
                 f"{name} – title {t['title']} ({video_cleanup.format_duration(t['duration'])})",
                 self.describe_dvd(opts), "Queued"))
             self.items[iid] = {"src": src, "rel": Path("."), "opts": replace(opts),
-                               "title": t["title"]}
+                               "title": t["title"], "duration": t["duration"]}
             added += 1
         self.log_line(f"Added {added} DVD title(s)" + (f" ({len(titles) - added} already "
                                                        "queued)" if added < len(titles) else ""))
@@ -1240,6 +1250,7 @@ class App:
                   self.btn_start, self.btn_browse, self.btn_beside):
             b.configure(state=idle)
         self.btn_stop.configure(state="normal" if running else "disabled")
+        self.btn_cancel.configure(state="normal" if running else "disabled")
 
     def start(self):
         todo = [iid for iid in self.items if self.is_pending(iid)]
@@ -1262,18 +1273,66 @@ class App:
         self.batch_size = len(todo)
         self.progress.configure(maximum=len(todo), value=0)
         self.stop_event.clear()
+        self.cancel_event.clear()
+        self.weights = {iid: self.weight(self.items[iid]) for iid in todo}
+        self.total_w, self.done_w, self.cur_frac = sum(self.weights.values()) or 1, 0, None
+        self.t0 = time.monotonic()
         self.set_running(True)
         batch = [(iid, self.items[iid]) for iid in todo]
         threading.Thread(target=self.worker, args=(batch, outroot), daemon=True).start()
-        self.set_summary(f"Working… 0 of {len(todo)}")
+        self.set_summary(self.working_text())
+
+    @staticmethod
+    def weight(item):
+        """How much work an item is, for the time estimate: roughly the size of the video."""
+        if item.get("title"):
+            return item.get("duration", 1800) * 400_000
+        try:
+            return max(item["src"].stat().st_size, 1)
+        except OSError:
+            return 1
+
+    @staticmethod
+    def time_left(seconds):
+        if seconds < 60:
+            return "less than a minute"
+        minutes = round(seconds / 60)
+        return f"about {minutes} min" if minutes < 60 else \
+            f"about {minutes // 60} h {minutes % 60:02d} min"
+
+    def working_text(self):
+        """"Working… 2 of 5", with a time estimate once enough is done to make one."""
+        text = f"Working… {sum(self.counts.values())} of {self.batch_size}"
+        done = self.done_w
+        if self.cur_frac:
+            iid, fraction = self.cur_frac
+            done += self.weights.get(iid, 0) * fraction
+        elapsed = time.monotonic() - self.t0
+        if elapsed >= 20 and done / self.total_w >= 0.03:
+            text += f" — {self.time_left(elapsed * (self.total_w - done) / done)} left"
+        return text
 
     def stop(self):
         self.stop_event.set()
         self.btn_stop.configure(state="disabled")
         self.set_summary("Stopping after the current file…")
 
+    def cancel_now(self):
+        if not self.running:
+            return
+        if not messagebox.askyesno("Stop now",
+                                   "Stop right away? The file being made is discarded, and "
+                                   "the files still waiting stay in the list."):
+            return
+        self.stop_event.set()
+        self.cancel_event.set()
+        self.btn_stop.configure(state="disabled")
+        self.btn_cancel.configure(state="disabled")
+        self.set_summary("Stopping…")
+
     def worker(self, batch, outroot):
         """Runs in a background thread; talks to the UI only through the queue."""
+        video_cleanup.set_cancel(self.cancel_event)
         for iid, item in batch:
             if self.stop_event.is_set():
                 self.q.put(("status", iid, "Cancelled", None))
@@ -1287,6 +1346,7 @@ class App:
                 if pct != last[0]:
                     last[0] = pct
                     self.q.put(("status", iid, f"Running… {pct}%", None))
+                    self.q.put(("frac", iid, fraction))
 
             try:
                 log = lambda m: self.q.put(("log", m))
@@ -1304,9 +1364,13 @@ class App:
                     self.q.put(("status", iid, f"Done → {detail.name}", "done"))
                 else:
                     self.q.put(("status", iid, f"Skipped: {detail}", "skipped"))
+            except video_cleanup.Cancelled:
+                self.q.put(("log", f"{item['src'].name}: stopped; nothing was kept"))
+                self.q.put(("status", iid, "Cancelled", None))
             except Exception as e:                       # report, keep going with the batch
                 self.q.put(("log", f"{item['src'].name}: failed: {e}"))
                 self.q.put(("status", iid, f"Failed: {str(e).splitlines()[0][:120]}", "failed"))
+        video_cleanup.set_cancel(None)
         self.q.put(("finished",))
 
     def poll(self):
@@ -1323,9 +1387,14 @@ class App:
                     if kind:
                         self.counts[kind] += 1
                         self.save_batch()                # a finished file is not kept
-                        done = sum(self.counts.values())
-                        self.progress.configure(value=done)
-                        self.set_summary(f"Working… {done} of {self.batch_size}")
+                        self.done_w += self.weights.get(iid, 0)
+                        self.cur_frac = None
+                        self.progress.configure(value=sum(self.counts.values()))
+                        self.set_summary(self.working_text())
+                elif msg[0] == "frac":
+                    self.cur_frac = (msg[1], msg[2])
+                    if not self.stop_event.is_set():
+                        self.set_summary(self.working_text())
                 elif msg[0] == "dvdscan":
                     self.dvd_scanned(msg[1], msg[2])
                 elif msg[0] == "finished":

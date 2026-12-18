@@ -9,7 +9,13 @@ opens a window around
 .BR video-cleanup-cli (1).
 Add files, whole folders or DVD titles to a batch list, choose the options, and press
 .BR Start .
-The batch runs in the background and the list shows the status of each item.
+The batch runs in the background and the list shows the status of each item and, after a
+few percent, a rough estimate of the time left.
+\fBStop after current file\fR finishes the file in progress and cancels the rest;
+\fBStop now\fR ends the file in progress at once, discards it, and leaves the unfinished items
+in the list.
+Before each file the program checks that the output drive and the temporary folder have room
+for it; a file that would not fit fails with a message and the batch continues.
 .SS Changing one job
 Click a waiting row to open its job options: the same options as the main window, and the name
 of the output file (empty means the automatic name).

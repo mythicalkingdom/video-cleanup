@@ -46,6 +46,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -68,6 +69,65 @@ class DependencyError(Exception):
 
 class ProcessingError(Exception):
     """A file could not be processed (message is suitable for showing to the user)."""
+
+
+class Cancelled(Exception):
+    """The caller asked to stop while a file was being processed (see set_cancel)."""
+
+
+_CANCEL = None
+
+
+def set_cancel(event):
+    """Give the threading.Event that stops the running ffmpeg as soon as it is set; the file
+    being made is then discarded and Cancelled is raised. None turns this off."""
+    global _CANCEL
+    _CANCEL = event
+
+
+def _watch(p):
+    """Kill the process p the moment the cancel event is set."""
+    event = _CANCEL
+    if event is None:
+        return
+
+    def guard():
+        while p.poll() is None:
+            if event.wait(0.2):
+                p.kill()
+                return
+    threading.Thread(target=guard, daemon=True).start()
+
+
+def _check_cancel():
+    if _CANCEL is not None and _CANCEL.is_set():
+        raise Cancelled("cancelled")
+
+
+def human_size(n):
+    """Bytes as text: 850 MB, 1.4 GB."""
+    for unit, size in (("GB", 1e9), ("MB", 1e6)):
+        if n >= size:
+            return f"{n / size:.1f} {unit}" if unit == "GB" else f"{n / size:.0f} {unit}"
+    return f"{n / 1e3:.0f} kB"
+
+
+def check_space(needs, margin=1.05):
+    """needs: [(folder, bytes)]. Raises ProcessingError if a drive would run out of room;
+    folders on the same drive are added together. A folder that doesn't exist yet counts as
+    its nearest existing parent."""
+    by_drive = {}
+    for folder, need in needs:
+        f = Path(folder).resolve()
+        while not f.exists() and f != f.parent:
+            f = f.parent
+        entry = by_drive.setdefault(os.stat(f).st_dev, [f, 0])
+        entry[1] += need
+    for f, need in by_drive.values():
+        free = shutil.disk_usage(f).free
+        if free < need * margin:
+            raise ProcessingError(f"not enough free space on {f}: about {human_size(need)} "
+                                  f"needed, {human_size(free)} free")
 
 
 @dataclass
@@ -166,13 +226,22 @@ def _run(cmd, cwd=None, want_stderr=False, timeout=None):
     exe = find_tool(cmd[0]) or cmd[0]
     # utf-8 explicitly: the Windows default code page can't decode ffprobe's output;
     # stdin=DEVNULL: a windowed (no console) app has no valid stdin to hand down
-    r = subprocess.run([exe, *cmd[1:]], capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", stdin=subprocess.DEVNULL, cwd=cwd, timeout=timeout,
-                       **_NO_WINDOW)
-    if r.returncode:
-        tail = r.stderr.strip()[-600:] or f"exit code {r.returncode}"
+    _check_cancel()
+    with subprocess.Popen([exe, *cmd[1:]], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding="utf-8", errors="replace",
+                          stdin=subprocess.DEVNULL, cwd=cwd, **_NO_WINDOW) as p:
+        _watch(p)
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            raise
+    _check_cancel()
+    if p.returncode:
+        tail = err.strip()[-600:] or f"exit code {p.returncode}"
         raise ProcessingError(f"{cmd[0]} failed: {tail}")
-    return r.stderr if want_stderr else r.stdout
+    return err if want_stderr else out
 
 
 def run_ffmpeg(*args, cwd=None):
@@ -190,6 +259,7 @@ def run_ffmpeg_progress(*args, on_time=None, cwd=None):
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
                          cwd=cwd, **_NO_WINDOW)
+    _watch(p)
     errors = []
     for line in p.stdout:
         key, _, value = line.strip().partition("=")
@@ -201,9 +271,11 @@ def run_ffmpeg_progress(*args, on_time=None, cwd=None):
                 pass                       # "N/A" before the first frame
         elif key not in _PROGRESS_KEYS and not key.startswith("stream_") and line.strip():
             errors.append(line.strip())
-    if p.wait():
+    code = p.wait()
+    _check_cancel()
+    if code:
         raise ProcessingError("ffmpeg failed: " + ("\n".join(errors[-8:])[-600:] or
-                                                   f"exit code {p.returncode}"))
+                                                   f"exit code {code}"))
 
 
 def crop_filter(opts, vinfo, log):
@@ -894,6 +966,11 @@ def process(src, outdir, opts, log=print, progress=None):
         return "planned", None
 
     outdir.mkdir(parents=True, exist_ok=True)
+    # the result and the cut pieces (in the temp folder) each need about this much room;
+    # a whole-video re-encode usually comes out smaller than its source
+    kept = sum(e - s for s, e in ranges) / content_end if content_end else 1.0
+    need = src.stat().st_size * min(kept, 1.0) * (0.6 if whole else 1.0)
+    check_space([(outdir, need), (tempfile.gettempdir(), need)])
     suffix = (OUT_SUFFIXES[0] if ads else OUT_SUFFIXES[2] if crop_vf
               else OUT_SUFFIXES[3] if whole else OUT_SUFFIXES[1])
     stem = clean_output_name(opts.output_name) or f"{src.stem}{suffix}"
@@ -1251,6 +1328,7 @@ def process_dvd(source, title, outdir, opts, log=print, progress=None):
         return "planned", None
 
     outdir.mkdir(parents=True, exist_ok=True)
+    check_space([(outdir, dur * 400_000)])                 # about 3 Mbit/s, generously
     stem = clean_output_name(opts.output_name) or f"{name} - title {title:02d}"
     dst = unique_path(outdir / f"{stem}.mp4")
     if opts.output_name and dst.name != f"{stem}.mp4":
