@@ -53,10 +53,10 @@ release; the workflow can also be started by hand from the Actions tab.
 Debian, Ubuntu and derivatives can install the `.deb` from the releases page:
 
 ```
-sudo apt install ./video-cleanup_1.4.0_all.deb
+sudo apt install ./video-cleanup_1.5.0_all.deb
 ```
 
-It pulls in Python 3, Tk and ffmpeg, adds a "Video Cleanup" menu entry, and installs two
+It pulls in Python 3, Tk and ffmpeg (and recommends `tkdnd`, for drag and drop), adds a "Video Cleanup" menu entry, and installs two
 commands: `video-cleanup` (the window) and `video-cleanup-cli` (the command line).
 Both have man pages (`man video-cleanup-cli`); the sources are in `man/`.
 To build it yourself: `tools/build-deb.sh` (needs `dpkg-deb`; the result is in `dist/`).
@@ -295,6 +295,13 @@ python3 video_cleanup_gui.py
    Auto-detect works.) The chosen items are added to the batch list
    **with a snapshot of those options**, so different items can have different options.
    Folders are expanded into individual files when added.
+   You can also **drag and drop**: drop video files or folders anywhere on the window (the
+   list gets a red border while they are over it), or a disc image (`.iso`) or a folder
+   holding `VIDEO_TS` to read it as a DVD. Other kinds of file are ignored, with a note in
+   the log, and nothing is added while a batch is running. The Windows installer includes
+   what this needs. On Linux the `.deb` recommends the `tkdnd` package; with a plain Python
+   install, `sudo apt install tkdnd` (or `pip install tkinterdnd2`) turns it on. Without
+   it the program works as before and the empty-list hint doesn't mention dropping.
    To change one job, click its row (Shift or Ctrl-click selects several rows without opening
    it): the **job options** window shows that job's options and its output name. **Save changes**
    keeps them for that job; **Use the main window's options** copies the main window's current
@@ -371,7 +378,7 @@ when it is missing. A workflow runs them on every push.
 
 The version is set in one place: `__version__` in `video_cleanup.py`. It is shown under the
 title in the window, printed by `video-cleanup-cli --version`, and used for the installer and
-the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.4.0`) and
+the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.5.0`) and
 push the tag. The release workflow builds the Windows exe and installer and the `.deb`, and
 fails if the tag and `__version__` differ.
 Also run `tools/build-deb.sh` to build the same `.deb` locally in `dist/`.

@@ -16,6 +16,13 @@ few percent, a rough estimate of the time left.
 in the list.
 Before each file the program checks that the output drive and the temporary folder have room
 for it; a file that would not fit fails with a message and the batch continues.
+.SS Drag and drop
+Video files and folders dropped on the window join the batch like \fBAdd files\fR and
+\fBAdd folder\fR do; a disc image (\fB.iso\fR) or a folder holding \fBVIDEO_TS\fR is read
+as a DVD.
+Other files are ignored with a note in the log, and nothing is added while a batch runs.
+This needs the \fBtkdnd\fR package (recommended by the Debian package); without it the program
+works as before.
 .SS Changing one job
 Click a waiting row to open its job options: the same options as the main window, and the name
 of the output file (empty means the automatic name).

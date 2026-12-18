@@ -83,6 +83,23 @@ def load_settings():
         return dict(DEFAULTS)
 
 
+def load_dnd(root):
+    """Load the drag-and-drop extension (tkdnd) if there is one: the tkinterdnd2 package,
+    which the Windows build carries, or the system's tkdnd (the Debian package of that
+    name). Returns False when neither is installed; the program works without it."""
+    try:
+        from tkinterdnd2 import TkinterDnD
+        TkinterDnD._require(root)
+        return True
+    except Exception:
+        pass
+    try:
+        root.tk.call("package", "require", "tkdnd")
+        return True
+    except tk.TclError:
+        return False
+
+
 def make_chime(path):
     """Write a short two-note chime (a WAV file) so no system sound files are needed."""
     rate, frames = 22050, bytearray()
@@ -638,7 +655,10 @@ class App:
         self.v_path = tk.StringVar(value="")
 
         self.build_styles()
+        self.dnd = load_dnd(root)
         self.build_ui()
+        if self.dnd:
+            self.enable_drop()
         self.check_tools()
         self.restore_batch()
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -741,6 +761,7 @@ class App:
         # -- batch list -------------------------------------------------------
         wrap = tk.Frame(main, bg="white", highlightthickness=1, highlightbackground=BORDER)
         wrap.pack(fill=tk.BOTH, expand=True)
+        self.list_frame = wrap
         self.tree = ttk.Treeview(wrap, columns=("file", "options", "status"),
                                  show="headings", selectmode="extended", height=4)
         for col, text, width in (("file", "File", 270), ("options", "Options", 300),
@@ -754,7 +775,9 @@ class App:
         self.tree_sb = ThinScrollbar(wrap, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=self.tree_sb.set)
         self.empty_label = tk.Label(wrap, bg="white", fg=MUTED, font=(ui, 11),
-                                    text="No files yet.\nUse “Add files…”, “Add folder…” or “Add DVD…”.")
+                                    text="No files yet.\nUse “Add files…”, “Add folder…” or “Add DVD…”"
+                                    + (",\nor drop files, folders or a DVD image here." if self.dnd
+                                       else "."))
         self.empty_label.place(relx=0.5, rely=0.55, anchor="center")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<ButtonRelease-1>", self.row_clicked)
@@ -1034,6 +1057,59 @@ class App:
                                                   if added < len(found) else ""))
         self.update_summary()
         self.save_batch()
+
+    # ------------------------------------------------------------ drag and drop
+
+    def enable_drop(self):
+        """Accept files dropped anywhere on the window (the list lights up while one is
+        over it)."""
+        call, register = self.root.tk.call, self.root.register
+        on_drop = register(self.on_drop)
+        on_enter = register(lambda: self.drop_hover(True) or "copy")
+        on_leave = register(lambda: self.drop_hover(False) or "copy")
+
+        def widgets(w):
+            yield w
+            for child in w.winfo_children():
+                if not isinstance(child, tk.Toplevel):
+                    yield from widgets(child)
+        for w in widgets(self.root):
+            call("tkdnd::drop_target", "register", str(w), "DND_Files")
+            call("bind", str(w), "<<Drop:DND_Files>>", f"{on_drop} %D")
+            call("bind", str(w), "<<DropEnter>>", on_enter)
+            call("bind", str(w), "<<DropLeave>>", on_leave)
+
+    def drop_hover(self, over):
+        self.list_frame.configure(highlightbackground=PRIMARY if over else BORDER,
+                                  highlightthickness=2 if over else 1)
+
+    def on_drop(self, data):
+        """Called by the drop extension: answer at once, and do the work afterwards (a
+        dialog opened here would hold up the program the files came from)."""
+        self.drop_hover(False)
+        self.root.after(10, self.files_dropped, data)
+        return "copy"
+
+    def files_dropped(self, data):
+        """Handle dropped paths (a Tcl list): video files and folders join the batch, a disc
+        image or VIDEO_TS folder is opened as a DVD, anything else is named in the log."""
+        paths = [Path(p) for p in self.root.tk.splitlist(data)]
+        if self.running:
+            self.log_line("note: files can be added when the batch has finished")
+            return
+        discs = [p for p in paths if video_cleanup.is_dvd_source(p)]
+        rest = [p for p in paths if p not in discs]
+        media = [p for p in rest if p.is_dir() or p.suffix.lower() in video_cleanup.VIDEO_EXTS]
+        for p in rest:
+            if p not in media:
+                self.log_line(f"note: {p.name} is not a video file, ignored")
+        if media:
+            self.add_paths(media)
+        if discs:
+            if len(discs) > 1:
+                self.log_line(f"note: only one disc can be read at a time; reading "
+                              f"{discs[0].name}, drop the others afterwards")
+            self.scan_dvd(str(discs[0]))
 
     # ------------------------------------------------------------ DVD
 

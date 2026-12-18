@@ -13,6 +13,6 @@ jobs:
       - uses: actions/setup-python@v7
         with: { python-version: '3.11' }
       - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg xvfb
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg xvfb tkdnd
       - name: Run the tests (the window tests need a display; xvfb provides one)
         run: xvfb-run -a python -m unittest discover -s tests -v

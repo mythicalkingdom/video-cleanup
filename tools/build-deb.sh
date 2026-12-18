@@ -2,11 +2,11 @@
 # Build a Debian/Ubuntu package: dist/video-cleanup_<version>_all.deb
 #
 #   tools/build-deb.sh            # version taken from __version__ in video_cleanup.py
-#   tools/build-deb.sh 1.4.0      # or give it
+#   tools/build-deb.sh 1.5.0      # or give it
 #
 # Needs dpkg-deb (and fakeroot, if you are not root). Installs the two scripts under
 # /usr/lib/video-cleanup, the commands `video-cleanup` (GUI) and `video-cleanup-cli`,
-# man pages, a menu entry and the icon. Depends on python3, python3-tk and ffmpeg.
+# man pages, a menu entry and the icon. Depends on python3, python3-tk and ffmpeg; recommends tkdnd (drag and drop).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -76,6 +76,7 @@ Section: video
 Priority: optional
 Architecture: all
 Depends: python3 (>= 3.10), python3-tk, ffmpeg
+Recommends: tkdnd
 Installed-Size: $SIZE
 Maintainer: Video Cleanup <noreply@users.noreply.github.com>
 Homepage: https://github.com/mythicalkingdom/video-cleanup

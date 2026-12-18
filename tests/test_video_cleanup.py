@@ -1055,6 +1055,66 @@ class JobDialogs(unittest.TestCase):
                         "they can be started again")
         self.assertEqual(str(self.app.btn_cancel.cget("state")), "disabled")
 
+    def drop_data(self, *paths):
+        """What the drop extension hands over: a Tcl list of paths."""
+        return self.tk._join(tuple(str(p) for p in paths))
+
+    def test_dropped_videos_and_folders_join_the_batch(self):
+        folder = Path(tempfile.mkdtemp(dir=WORK))
+        spaced = folder / "Show {1} - s01e01 café.mp4"       # spaces, braces, accents
+        shutil.copy(WORK / "base.mp4", spaced)
+        sub = folder / "season 2"
+        sub.mkdir()
+        shutil.copy(WORK / "base.mp4", sub / "ep.mkv")
+        notes = folder / "notes.txt"
+        notes.write_text("not a video")
+        self.app.files_dropped(self.drop_data(spaced, sub, notes))
+        names = [self.app.tree.set(i, "file") for i in self.app.items]
+        self.assertIn(spaced.name, names)
+        self.assertIn("ep.mkv", names)
+        self.assertNotIn("notes.txt", names)
+        self.assertIn("note: notes.txt is not a video file, ignored",
+                      self.app.log.get("1.0", "end"))
+
+    def test_a_dropped_disc_is_read_as_a_dvd(self):
+        folder = Path(tempfile.mkdtemp(dir=WORK))
+        iso, other = folder / "disc.iso", folder / "second.iso"
+        iso.write_bytes(b"x")
+        other.write_bytes(b"x")
+        scanned = []
+        self.app.scan_dvd = scanned.append
+        before = len(self.app.items)
+        self.app.files_dropped(self.drop_data(iso, other))
+        self.assertEqual(scanned, [str(iso)])
+        self.assertEqual(len(self.app.items), before, "a disc is not added as a file")
+        self.assertIn("only one disc", self.app.log.get("1.0", "end"))
+
+    def test_nothing_is_added_while_a_batch_runs(self):
+        self.app.running = True
+        before = len(self.app.items)
+        self.app.files_dropped(self.drop_data(WORK / "margins.mp4"))
+        self.app.running = False
+        self.assertEqual(len(self.app.items), before)
+        self.assertIn("when the batch has finished", self.app.log.get("1.0", "end"))
+
+    def test_the_extension_hands_drops_to_the_window(self):
+        if not self.app.dnd:
+            self.skipTest("the drag-and-drop extension (tkdnd) is not installed")
+        # tkdnd runs the widget's binding with %D replaced by the dropped data
+        for widget in (self.root, self.app.tree, self.app.empty_label):
+            script = self.root.tk.call("bind", str(widget), "<<Drop:DND_Files>>")
+            self.assertTrue(script, f"{widget} accepts drops")
+        script = self.root.tk.call("bind", str(self.app.tree), "<<Drop:DND_Files>>")
+        data = self.tk._join((self.drop_data(WORK / "margins.mp4"),))
+        self.assertEqual(self.root.tk.eval(script.replace("%D", data)), "copy")
+        deadline = time.time() + 5
+        while time.time() < deadline and not any(
+                self.app.tree.set(i, "file") == "margins.mp4" for i in self.app.items):
+            self.root.update()
+            time.sleep(0.02)
+        self.assertTrue(any(self.app.tree.set(i, "file") == "margins.mp4"
+                            for i in self.app.items))
+
     def test_changes_survive_a_restart(self):
         dlg = self.click(self.a)
         dlg.v_name.set("Kept")
