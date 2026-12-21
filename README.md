@@ -53,7 +53,7 @@ release; the workflow can also be started by hand from the Actions tab.
 Debian, Ubuntu and derivatives can install the `.deb` from the releases page:
 
 ```
-sudo apt install ./video-cleanup_1.5.0_all.deb
+sudo apt install ./video-cleanup_1.6.0_all.deb
 ```
 
 It pulls in Python 3, Tk and ffmpeg (and recommends `tkdnd`, for drag and drop), adds a "Video Cleanup" menu entry, and installs two
@@ -74,7 +74,8 @@ The files this was written for mark each ad break as an MP4 **chapter titled
 4. The pieces keep their original timestamps, shifted back by the length of the ads
    removed before them, so audio and video stay in sync.
 
-The output is a new `.mp4`. Your original is never modified.
+The output is a new `.mp4`, or a `.mkv` if you choose that (see *Output format* below). Your
+original is never modified.
 
 Files are only changed if they contain an advertisement chapter (or you ask for
 `--skip-start` / `--skip-end`). Otherwise they are skipped with a message.
@@ -112,13 +113,14 @@ skipped.
 |---|---|
 | `-o`, `--output-dir DIR` | Write results to `DIR` (created if needed). Default: beside each input. With `-r`, the subfolder layout is mirrored under `DIR`. |
 | `-r`, `--recursive` | Also process video files in subfolders of any folder given. |
-| `--subtitles` | Carry text subtitles into the output, re-timed to match the cuts. Each track keeps its language, name and its default, forced and hearing-impaired flags. |
+| `--format mp4\|mkv\|auto` | Output file type (default `mp4`). `mkv` keeps DVD and Blu-ray **picture subtitles** and copies DTS audio; `auto` gives an `.mkv` for an `.mkv` input and an `.mp4` for anything else. See *Output format* below. |
+| `--subtitles` | Carry subtitles into the output, re-timed to match the cuts (picture subtitles need `--format mkv`). Each track keeps its language, name and its default, forced and hearing-impaired flags. |
 | `--skip-start SEC` | Drop the first ~`SEC` seconds (e.g. a banner), cutting at the **nearest keyframe**. |
 | `--skip-end SEC` | Drop the last ~`SEC` seconds, cutting at the nearest keyframe. |
 | `--crop-left PX`, `--crop-right PX`, `--crop-top PX`, `--crop-bottom PX` | Crop that many pixels from each edge. This **re-encodes the whole video** (libx264, CRF 18), so it takes minutes instead of seconds; the audio is still copied. Cuts are exact. See below. |
 | `--reencode` | Re-encode the **whole video** (libx264) instead of copying it. Slow, but the cuts are exact and the quality is uniform. Implied by any crop. |
 | `--quality CRF` | x264 quality for everything that is re-encoded, 0-51: lower is better and bigger (18 near-lossless, 23 is x264's own default). Default: 18 for a whole video, 14 for the short stretches next to cuts. |
-| `--output-name NAME` | Name for the output file (`.mp4` is added). Only when exactly one file comes out; an existing file is never overwritten (a number is added). Default: automatic, such as `<name> (no ads).mp4`. |
+| `--output-name NAME` | Name for the output file (`.mp4` or `.mkv` is added). Only when exactly one file comes out; an existing file is never overwritten (a number is added). Default: automatic, such as `<name> (no ads).mp4`. |
 | `--keep-ads` | Do not remove the advertisement chapters. Use it with the other options, for example `--keep-ads --crop-left 80` crops a video and leaves its ads in. |
 | `--auto-crop` | Find the borders that never change (black bars, or static margins such as the page around a screen capture) and crop them. Re-encodes the whole video. With `--dry-run` it only reports what it found. |
 | `--max-height PX` | Scale the picture down to at most PX high (never up), keeping its shape. Re-encodes the whole video. |
@@ -218,14 +220,16 @@ Give an `.iso` image, a folder that holds `VIDEO_TS`, or a drive (such as `/dev/
 of a video file. The window's **Add DVD…** menu lists the drives it finds. Results from a
 drive go to your home folder unless you choose an output folder, and are named after the
 disc's volume label. A
-DVD is always re-encoded to an MP4 (there are no ads to cut), named
-`<disc> - title NN.mp4`:
+DVD is always re-encoded (there are no ads to cut), to an MP4 unless you choose MKV, named
+`<disc> - title NN.mp4` (`.mkv`):
 
     video-cleanup-cli --list-titles film.iso
     video-cleanup-cli --title 2 --max-height 576 film.iso
 
 - The title's chapters are kept; its audio is copied (AC-3 and the like) or converted to AAC
-  when MP4 can't hold it. DVD subtitles are pictures, so they are not carried over.
+  when the output can't hold it (MKV can also hold DTS). DVD subtitles are pictures: with
+  `--subtitles --format mkv` every subtitle track of the title is copied into the MKV with
+  its language (an MP4 can't hold them, and the log says so).
 - Crop, `--auto-crop`, `--max-height`, `--codec`, `--preset` and `--quality` work as for
   other files.
 - Discs made of still pictures with narration or music (a slide for half a minute at a time)
@@ -251,16 +255,40 @@ DVD is always re-encoded to an MP4 (there are no ads to cut), named
 ### Notes on different kinds of files
 
 - **MKV (Matroska) files** work like MP4 files: chapters, tags and (with `--subtitles`)
-  text subtitles are read, and the result is always an `.mp4`. What the MP4 can't hold is
-  handled for you, with a note in the log:
+  subtitles are read. The result is an `.mp4` unless you choose MKV output (`--format mkv`,
+  or `auto`), which also keeps DTS audio and picture subtitles (see below). What an MP4
+  can't hold is handled for you, with a note in the log:
   - video other than H.264 or H.265 (VP9, AV1, older MPEG-4 and so on) can't be cut by
     copying, so the whole video is re-encoded to H.264;
   - H.265 video is cut on keyframes (the short exact re-encode next to a cut needs
     H.264), so a little of an ad may remain, as with `--keyframe-cuts`;
-  - audio is copied when it is AAC, AC-3, E-AC-3, MP3, MP2 or Opus, and converted to AAC
-    otherwise (DTS, FLAC, TrueHD and so on). Converting lossless audio loses the lossless
-    part;
-  - image-based subtitles (PGS, DVD) and attachments such as fonts are not carried over.
+  - audio is copied when it is AAC, AC-3, E-AC-3, MP3, MP2 or Opus (and DTS, when the
+    output is an MKV), and converted to AAC otherwise (FLAC, TrueHD and so on, and DTS in
+    an MP4). Converting lossless audio loses the lossless part;
+  - picture subtitles (PGS, DVD) are carried only into an MKV; attachments such as fonts
+    and cover pictures are not carried over.
+
+### Output format
+
+`--format mkv` (or **Output format** in the window, per job) writes a Matroska file instead of
+an MP4. Cutting, re-encoding, chapters, tags, crop and hardware encoding work the same way;
+what changes is what the file can hold:
+
+- **DVD and Blu-ray picture subtitles** (VobSub / `dvd_subtitle`, PGS / `hdmv_pgs_subtitle`)
+  are carried over with `--subtitles`, each with its language, name and
+  default / forced flags. They are cut like the video: a caption that starts inside a removed
+  ad is dropped; a PGS caption that was on screen when a kept part begins is shown again at
+  its start and cleared where it ended, and one still showing at the end of a kept part is
+  cleared there, so nothing is lost or left on screen. A DVD-style caption that begins before a
+  cut and lasts into the kept part is dropped. Reading them takes one pass over the whole
+  file (minutes for a large film), and a DVD title's are copied as they are. Other picture
+  formats (DVB) are still left out, with a note.
+- **Text subtitles** are written as SRT (the styling of SSA/ASS subtitles is not kept) and
+  the track name is stored as the track's title.
+- **DTS audio** is copied untouched (including 7.1 tracks); FLAC, TrueHD and the like are
+  still converted to AAC, because the pieces are cut through MPEG-TS, which can't carry them.
+- The name ends in `.mkv`; `auto` follows the source (an `.mkv` file gives `.mkv`, other
+  files `.mp4`, a DVD `.mkv` only when its subtitles are wanted).
 
 - Files that mark ad breaks with "Advertisement" chapters work as described above. (In
   testing, the removed time matched the ad duration recorded in the file's own metadata.)
@@ -352,17 +380,21 @@ mk_ssh project. The window icon is `video_cleanup.png` next to `video_cleanup_gu
   `--pattern` or support that doesn't exist yet.
 - **Exact cuts need H.264 video.** Other codecs fall back to keyframe cuts, with a
   warning.
-- **Subtitles:** only text tracks (for example `mov_text`, SRT, WebVTT) are carried
-  over, with their language, name and default / forced / hearing-impaired flags (the name
-  is stored as the MP4 track's handler name, which is what players show). Styling tags are
-  simplified. Bitmap subtitles (DVD, Blu-ray) are not carried over; the log names each one it
-  leaves out. An MP4 written by ffmpeg always marks its first subtitle track as default, even
-  if the source had no default track.
+- **Subtitles:** text tracks (for example `mov_text`, SRT, WebVTT) are carried
+  over, with their language, name and default / forced / hearing-impaired flags (in an MP4
+  the name is stored as the track's handler name, which is what players show). Styling tags
+  are simplified. Picture subtitles (DVD, Blu-ray) are carried only into an MKV
+  (`--format mkv`); for an MP4 the log names each one it leaves out. An MP4 written by
+  ffmpeg always marks its first subtitle track as default, even if the source had no
+  default track.
 - **Timing precision:** video cuts are frame-exact. Audio is copied, so it is cut on
   audio-frame boundaries (about 21 ms), which is not noticeable. Sync was checked from
   timestamps on H.264/AAC files with chapter-marked ads and by listening to two of them; if you hit a
   file where audio and video drift, please keep it as a test case.
-- The output is always `.mp4`.
+- The output is an `.mp4` unless you choose `.mkv`; other containers are not offered.
+- **Not carried over into an MKV either:** attachments (fonts, cover pictures), the 3D second
+  view of an MVC file (only the 2D base view is read), audio track names, and FLAC / TrueHD
+  audio as lossless (converted to AAC).
 
 ## Tests
 
@@ -378,7 +410,7 @@ when it is missing. A workflow runs them on every push.
 
 The version is set in one place: `__version__` in `video_cleanup.py`. It is shown under the
 title in the window, printed by `video-cleanup-cli --version`, and used for the installer and
-the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.5.0`) and
+the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.6.0`) and
 push the tag. The release workflow builds the Windows exe and installer and the `.deb`, and
 fails if the tag and `__version__` differ.
 Also run `tools/build-deb.sh` to build the same `.deb` locally in `dist/`.

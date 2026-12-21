@@ -50,7 +50,7 @@ import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-__version__ = "1.5.0"      # the one place the version is set; releases are tagged v<this>
+__version__ = "1.6.0"      # the one place the version is set; releases are tagged v<this>
 DEFAULT_PATTERN = r"^\s*ad(vert(isement|ising)?)?s?\s*$"
 VIDEO_EXTS = {".mp4", ".m4v", ".mov", ".mkv"}
 PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow",
@@ -150,6 +150,7 @@ class Options:
     max_height: int = 0           # scale the whole video down to at most this height (0 = off)
     auto_crop: bool = False       # find the unchanging borders and crop them (re-encodes everything)
     hardware: str = "off"         # whole-video re-encodes: "off", "auto" or "nvenc"
+    format: str = "mp4"           # output container: "mp4", "mkv", or "auto" (like the source)
     output_name: str = ""         # name for the output file (without .mp4); "" = automatic
     deinterlace: str = "auto"     # DVD only: "auto" (frames flagged interlaced), "always", "off"
     dvd_audio: int = 0            # DVD only: 0 = all audio tracks, k = only track k (1-based)
@@ -309,6 +310,20 @@ def default_crf(whole, codec):
     if not whole:
         return 14             # the short stretches next to cuts: tiny, so very high quality
     return 22 if codec == "h265" else 18
+
+
+FORMATS = ("mp4", "mkv", "auto")
+
+
+def output_format(choice, src, disc=False, subtitles=False):
+    """"mp4" or "mkv" for a format choice. "auto" follows the source: an .mkv file gives mkv,
+    other files give mp4, and a disc gives mkv only if its subtitles are wanted (an MP4
+    can't hold them)."""
+    if choice == "auto":
+        if disc:
+            return "mkv" if subtitles else "mp4"
+        return "mkv" if Path(src).suffix.lower() == ".mkv" else "mp4"
+    return "mkv" if choice == "mkv" else "mp4"
 
 
 HARDWARE = ("off", "auto", "nvenc")
@@ -557,6 +572,7 @@ def video_packets(path, t0, t1):
 # audio codecs that can go through the MPEG-TS pieces and into an MP4 as they are;
 # anything else (DTS, FLAC, ...) is converted to AAC when the pieces are cut
 COPY_AUDIO = {"aac", "ac3", "eac3", "mp3", "mp2", "opus"}
+COPY_AUDIO_MKV = COPY_AUDIO | {"dts"}          # (an MP4 can't hold DTS)
 # video codecs that can be cut by copying (through MPEG-TS pieces); others are re-encoded
 COPY_BSF = {"h264": "h264_mp4toannexb", "hevc": "hevc_mp4toannexb"}
 
@@ -569,18 +585,19 @@ def audio_streams(path):
             for s in data.get("streams", [])]
 
 
-def audio_args(streams, log=None):
+def audio_args(streams, log=None, fmt="mp4"):
     """ffmpeg options for the audio streams: copy what can be copied, convert the rest to
     AAC. Returns (cut_args, final_codecs): options for cutting the pieces, and the codec each
-    stream has afterwards."""
+    stream has afterwards. An MKV can keep DTS as it is."""
     args, final = [], []
+    copyable = COPY_AUDIO_MKV if fmt == "mkv" else COPY_AUDIO
     for k, (codec, channels) in enumerate(streams):
-        if codec in COPY_AUDIO:
+        if codec in copyable:
             final.append(codec)
             continue
         if log:
             log(f"    note: audio track {k + 1} is {codec or 'unknown'}, which can't be "
-                "copied into the MP4; converting it to AAC")
+                f"copied into the {fmt.upper()}; converting it to AAC")
         args += [f"-c:a:{k}", "aac", f"-b:a:{k}", f"{min(640, 96 * channels)}k"]
         final.append("aac")
     return args, final
@@ -632,10 +649,10 @@ def clip_ranges(ranges, lo, hi):
 
 def clean_output_name(text):
     """The output file name (without extension) for what the user typed: "" for none, else
-    the name with a trailing .mp4 removed. Raises ValueError, with a message fit to show,
+    the name with a trailing .mp4 or .mkv removed. Raises ValueError, with a message fit to show,
     if it can't be a file name."""
     name = text.strip()
-    if name.lower().endswith(".mp4"):
+    if name.lower().endswith((".mp4", ".mkv")):
         name = name[:-4]
     name = name.strip().rstrip(". ")
     if not name:
@@ -722,18 +739,186 @@ def write_srt(cues, path):
                             for i, (a, b, t) in enumerate(cues, 1)), encoding="utf-8")
 
 
-def build_subtitles(src, ranges, tmp, log):
-    """Extract each text subtitle track, re-time it, return [(srt_path, track)] where track is
-    the subtitle_streams entry (language, title, flags). Picture-based tracks (DVD, Blu-ray)
-    can't be carried into an MP4; they are named in the log."""
+PICTURE_SUBS = {"dvd_subtitle": "S_VOBSUB", "hdmv_pgs_subtitle": "S_HDMV/PGS"}
+
+
+def parse_hexdump(text):
+    """The bytes of an ffprobe -show_data dump ("00000000: 5047 ...  PG...")."""
+    out = bytearray()
+    for line in text.split("\n"):
+        if len(line) > 10 and line[8:10] == ": ":
+            out += bytes.fromhex(line[10:50].replace(" ", ""))
+    return bytes(out)
+
+
+def read_picture_subs(src, indexes):
+    """{stream index: (codec private data, [(pts, duration or None, data)])} for the picture
+    subtitle streams `indexes`, read in one pass over the file."""
+    data = json.loads(_run(
+        ["ffprobe", "-v", "error", "-select_streams", "s", "-show_data", "-show_entries",
+         "stream=index,extradata:packet=stream_index,pts_time,duration_time,size,data",
+         "-of", "json", str(src)]))
+    private = {s["index"]: parse_hexdump(s.get("extradata", ""))
+               for s in data.get("streams", []) if s["index"] in indexes}
+    packets = {i: [] for i in indexes}
+    for pkt in data.get("packets", []):
+        i = pkt.get("stream_index")
+        if i not in packets or pkt.get("pts_time") in (None, "N/A"):
+            continue
+        raw = parse_hexdump(pkt.get("data", ""))
+        if len(raw) != int(pkt.get("size", -1)):
+            raise ProcessingError(f"could not read the subtitle packets of track {i}")
+        dur = pkt.get("duration_time")
+        dur = float(dur) if dur not in (None, "N/A") and float(dur) < 86400 else None
+        packets[i].append((float(pkt["pts_time"]), dur, raw))
+    return {i: (private.get(i, b""), sorted(packets[i], key=lambda p: p[0])) for i in indexes}
+
+
+def pgs_info(data):
+    """(shows something, can be shown on its own, state byte) for one PGS display set (a
+    Matroska block: segments of type, 2-byte size, payload)."""
+    i, kinds, state, objects = 0, [], 0, 0
+    while i + 3 <= len(data):
+        kind, size = data[i], int.from_bytes(data[i + 1:i + 3], "big")
+        payload = data[i + 3:i + 3 + size]
+        kinds.append(kind)
+        if kind == 0x16 and len(payload) >= 11:          # presentation composition segment
+            state, objects = payload[7], payload[10]
+        i += 3 + size
+    return objects > 0, objects > 0 and 0x15 in kinds and state in (0x40, 0x80), state
+
+
+def pgs_restate(data, state):
+    """The display set with the composition state of its first segment changed."""
+    if data[0] != 0x16 or len(data) < 10:
+        return data
+    return data[:3 + 7] + bytes([state]) + data[3 + 8:]
+
+
+def pgs_clear(like, number):
+    """A display set that clears the screen, made to match the picture size of `like`."""
+    size = like[3:3 + 5] if len(like) >= 8 and like[0] == 0x16 else b"\x07\x80\x04\x38\x10"
+    payload = size + number.to_bytes(2, "big") + bytes([0x00, 0x00, 0x00, 0x00])
+    return bytes([0x16]) + len(payload).to_bytes(2, "big") + payload + bytes([0x80, 0, 0])
+
+
+def cut_picture_packets(packets, ranges, codec, base=0.0):
+    """Keep the picture-subtitle packets inside the kept ranges and move them to where that
+    part of the video ends up (plus `base` seconds). Returns [(time, duration, data)].
+    For PGS, a caption on screen when a range begins is shown again at its start, and one
+    still on screen when a range ends is cleared there, so no caption is lost or left behind."""
+    pgs = codec == "hdmv_pgs_subtitle"
+    out, where, number = [], 0.0, 0
+    for s, e in ranges:
+        shown = None                      # the display set on screen at s (PGS)
+        for pts, dur, data in packets:
+            if pts >= s:
+                break
+            if pgs:
+                on, alone, state = pgs_info(data)
+                shown = (pts, dur, data, state) if on and alone else None
+        visible = False
+        if shown:
+            out.append((where + base, None, pgs_restate(shown[2], 0x80)))
+            visible = True
+        for pts, dur, data in packets:
+            if pts < s - 1e-9 or pts >= e - 1e-9:
+                continue
+            if pgs:
+                visible = pgs_info(data)[0]
+            elif dur is not None:
+                dur = max(0.0, min(dur, e - pts))
+            out.append((where + (pts - s) + base, dur, data))
+        if pgs and visible:
+            number += 1
+            like = out[-1][2]
+            out.append((where + (e - s) + base, None, pgs_clear(like, number)))
+        where += e - s
+    return out
+
+
+def _vint(n):
+    for length in range(1, 9):
+        if n < (1 << (7 * length)) - 1:
+            return (n | (1 << (7 * length))).to_bytes(length, "big")
+    raise ValueError("too large")
+
+
+def _el(ident, payload):
+    return ident + _vint(len(payload)) + payload
+
+
+def _uint(n):
+    return n.to_bytes(max(1, (n.bit_length() + 7) // 8), "big")
+
+
+def write_picture_mkv(path, codec, private, packets, language="und"):
+    """Write one picture-subtitle track as a small Matroska file, for ffmpeg to copy from.
+    packets: [(seconds, duration or None, data)] in time order."""
+    entry = (_el(b"\xD7", _uint(1)) + _el(b"\x73\xC5", _uint(1)) + _el(b"\x83", _uint(17))
+             + _el(b"\x86", PICTURE_SUBS[codec].encode()) + _el(b"\x9C", _uint(0))
+             + _el(b"\x22\xB5\x9C", (language or "und").encode()))
+    if private:
+        entry += _el(b"\x63\xA2", private)
+    header = _el(b"\x1A\x45\xDF\xA3", _el(b"\x42\x86", _uint(1)) + _el(b"\x42\xF7", _uint(1))
+                 + _el(b"\x42\xF2", _uint(4)) + _el(b"\x42\xF3", _uint(8))
+                 + _el(b"\x42\x82", b"matroska") + _el(b"\x42\x87", _uint(4))
+                 + _el(b"\x42\x85", _uint(2)))
+    body = (_el(b"\x15\x49\xA9\x66", _el(b"\x2A\xD7\xB1", _uint(1000000))
+                + _el(b"\x4D\x80", b"video-cleanup") + _el(b"\x57\x41", b"video-cleanup"))
+            + _el(b"\x16\x54\xAE\x6B", _el(b"\xAE", entry)))
+    clusters = []
+    for t, dur, data in packets:
+        ms = max(0, round(t * 1000))
+        block = _el(b"\xA1", b"\x81\x00\x00\x00" + data)
+        if dur:
+            block += _el(b"\x9B", _uint(max(1, round(dur * 1000))))
+        clusters.append(_el(b"\x1F\x43\xB6\x75", _el(b"\xE7", _uint(ms)) + _el(b"\xA0", block)))
+    Path(path).write_bytes(header + _el(b"\x18\x53\x80\x67", body + b"".join(clusters)))
+
+
+def build_subtitles(src, ranges, tmp, log, fmt="mp4"):
+    """Re-time each subtitle track the output format can hold; returns [(kind, path, track)]
+    in the source's order, where kind is "text" (an SRT file) or "picture" (a small MKV) and
+    track is the subtitle_streams entry (language, title, flags). Picture tracks (DVD,
+    Blu-ray) need an MKV output; for an MP4 they are named in the log."""
     subs = []
     streams = subtitle_streams(src)
+    wanted = []
     for t in streams:
-        if t["codec"] not in TEXT_SUB_CODECS:
+        if t["codec"] in TEXT_SUB_CODECS:
+            wanted.append(t)
+        elif t["codec"] in PICTURE_SUBS and fmt == "mkv":
+            wanted.append(t)
+        elif t["codec"] in PICTURE_SUBS:
+            log(f"    note: subtitle track {t['index']} ({t['lang']}) is picture-based "
+                f"({t['codec']}) and can't be carried into an MP4; choose MKV output to keep it")
+        else:
             log(f"    note: subtitle track {t['index']} ({t['lang']}) is picture-based "
                 f"({t['codec'] or 'unknown'}) and can't be carried over")
-    for track in (t for t in streams if t["codec"] in TEXT_SUB_CODECS):
+    pictures = {t["index"] for t in wanted if t["codec"] in PICTURE_SUBS}
+    picture_data = {}
+    if pictures:
+        log("    reading the picture subtitles (this reads the whole file once) ...")
+        try:
+            picture_data = read_picture_subs(src, pictures)
+        except ProcessingError as e:
+            log(f"    warning: could not read the picture subtitles: {e}")
+    for track in wanted:
         idx, lang = track["index"], track["lang"]
+        name = f" \"{track['title']}\"" if track["title"] else ""
+        flags = f" [{', '.join(track['flags'])}]" if track["flags"] else ""
+        if idx in pictures:
+            if idx not in picture_data:
+                continue
+            private, packets = picture_data[idx]
+            cut = cut_picture_packets(packets, ranges, track["codec"], BASE)
+            out = tmp / f"sub{idx}.mkv"
+            write_picture_mkv(out, track["codec"], private, cut, lang)
+            subs.append(("picture", out, track))
+            log(f"    subtitles ({lang}){name}{flags}: {len(cut)} picture(s) kept "
+                f"({track['codec']})")
+            continue
         raw = tmp / f"sub{idx}_raw.srt"
         try:
             run_ffmpeg("-i", str(src), "-map", f"0:{idx}", "-c:s", "srt", str(raw))
@@ -744,9 +929,7 @@ def build_subtitles(src, ranges, tmp, log):
                            ranges, BASE)      # BASE: the final mux shifts everything back
         out = tmp / f"sub{idx}.srt"
         write_srt(cues, out)
-        subs.append((out, track))
-        name = f" \"{track['title']}\"" if track["title"] else ""
-        flags = f" [{', '.join(track['flags'])}]" if track["flags"] else ""
+        subs.append(("text", out, track))
         log(f"    subtitles ({lang}){name}{flags}: {len(cues)} cue(s) kept")
     return subs
 
@@ -755,7 +938,7 @@ def build_subtitles(src, ranges, tmp, log):
 
 def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
                  progress=None, whole=False, quality=None, codec="h264", preset=None,
-                 hw=""):
+                 hw="", fmt="mp4"):
     """Cut the kept ranges into a video track and an audio track (lists of MPEG-TS
     pieces whose timestamps are the originals minus the ad time removed before them).
     With whole=True (or a vf filter chain, such as crop/scale) every kept range is
@@ -773,7 +956,7 @@ def build_tracks(src, ranges, tmp, exact, vinfo, content_end, log, vf=None,
 
     vsegs, asegs = [], []
     a_streams = audio_streams(src)
-    a_cut_args, _ = audio_args(a_streams, log)             # (logs the conversions once)
+    a_cut_args, _ = audio_args(a_streams, log, fmt)        # (logs the conversions once)
     removed = 0.0     # ad time removed before the current range
 
     def common(start, length):
@@ -974,16 +1157,17 @@ def process(src, outdir, opts, log=print, progress=None):
     suffix = (OUT_SUFFIXES[0] if ads else OUT_SUFFIXES[2] if crop_vf
               else OUT_SUFFIXES[3] if whole else OUT_SUFFIXES[1])
     stem = clean_output_name(opts.output_name) or f"{src.stem}{suffix}"
-    dst = unique_path(outdir / f"{stem}.mp4")
-    if opts.output_name and dst.name != f"{stem}.mp4":
-        log(f"    note: {stem}.mp4 already exists, so the result is {dst.name}")
+    fmt = output_format(opts.format, src)
+    dst = unique_path(outdir / f"{stem}.{fmt}")
+    if opts.output_name and dst.name != f"{stem}.{fmt}":
+        log(f"    note: {stem}.{fmt} already exists, so the result is {dst.name}")
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
             tmp = Path(tmpname)
             try:
                 vsegs, asegs = build_tracks(src, ranges, tmp, opts.exact, vinfo, content_end,
                                             log, vf, progress, whole, opts.quality,
-                                            opts.codec, opts.preset, hw)
+                                            opts.codec, opts.preset, hw, fmt)
             except ProcessingError as e:
                 if not hw:
                     raise
@@ -993,10 +1177,11 @@ def process(src, outdir, opts, log=print, progress=None):
                     old.unlink(missing_ok=True)
                 vsegs, asegs = build_tracks(src, ranges, tmp, opts.exact, vinfo, content_end,
                                             log, vf, progress, whole, opts.quality,
-                                            opts.codec, opts.preset, "")
-            subs = build_subtitles(src, ranges, tmp, log) if opts.subtitles else []
+                                            opts.codec, opts.preset, "", fmt)
+            subs = build_subtitles(src, ranges, tmp, log, fmt) if opts.subtitles else []
             if opts.subtitles and not subs:
-                log("    note: no text subtitle track found")
+                log("    note: no subtitle track found" if fmt == "mkv"
+                    else "    note: no text subtitle track found")
             # byte-wise TS concatenation keeps the timestamps assigned above; audio and
             # video are joined separately and then muxed, so each is cut exactly where
             # it should be
@@ -1010,19 +1195,20 @@ def process(src, outdir, opts, log=print, progress=None):
                 maps += ["-map", f"{n}:a"]
                 n += 1
             sub_args = []
-            if (opts.codec == "h265" and whole) or (
-                    vinfo.get("codec_name") == "hevc" and not whole):
+            if fmt == "mp4" and ((opts.codec == "h265" and whole) or (
+                    vinfo.get("codec_name") == "hevc" and not whole)):
                 sub_args += ["-tag:v", "hvc1"]         # the tag Apple players and TVs expect
-            for k, (srt, track) in enumerate(subs):
+            for k, (kind, srt, track) in enumerate(subs):
                 inputs += ["-i", srt.name]
                 maps += ["-map", f"{n}:0"]
+                sub_args += [f"-c:s:{k}", "copy" if kind == "picture"
+                             else "srt" if fmt == "mkv" else "mov_text"]
                 sub_args += [f"-metadata:s:s:{k}", f"language={track['lang']}"]
-                if track["title"]:                  # players show the handler name
-                    sub_args += [f"-metadata:s:s:{k}", f"handler_name={track['title']}"]
+                if track["title"]:                  # an MP4 shows the handler name
+                    sub_args += [f"-metadata:s:s:{k}", ("title" if fmt == "mkv"
+                                                        else "handler_name") + f"={track['title']}"]
                 sub_args += [f"-disposition:s:{k}", "+".join(track["flags"]) or "0"]
                 n += 1
-            if subs:
-                sub_args = ["-c:s", "mov_text", *sub_args]
             # the original's tags, and its chapters minus the ads, shifted to match
             tags = get_tags(src)
             chapters_out = retime_chapters(chapters, ranges, is_ad)
@@ -1033,11 +1219,12 @@ def process(src, outdir, opts, log=print, progress=None):
                 n += 1
             # TS holds AAC as ADTS, MP4 needs the AudioSpecificConfig
             a_final_args = []
-            for k, codec in enumerate(audio_args(audio_streams(src))[1]):
+            for k, codec in enumerate(audio_args(audio_streams(src), fmt=fmt)[1]):
                 if codec == "aac":
                     a_final_args += [f"-bsf:a:{k}", "aac_adtstoasc"]
             run_ffmpeg(*inputs, *maps, "-output_ts_offset", f"{-BASE:.6f}", "-c", "copy",
-                       *sub_args, *a_final_args, "-movflags", "+faststart",
+                       *sub_args, *a_final_args,
+                       *(["-movflags", "+faststart"] if fmt == "mp4" else []),
                        str(dst.resolve()), cwd=tmp)
     except BaseException:
         dst.unlink(missing_ok=True)             # never leave a half-written file behind
@@ -1263,9 +1450,12 @@ def process_dvd(source, title, outdir, opts, log=print, progress=None):
     name = dvd_name(source)
     log(f"{name}, title {title}: {format_duration(dur)}, {v['width']}x{v['height']}, "
         f"{len(info['audio'])} audio track(s), {len(info['chapters'])} chapter(s)")
-    if opts.skip_start or opts.skip_end or opts.subtitles:
-        log("    note: DVD titles are converted whole; skip start/end and subtitles are "
-            "not used (DVD subtitles are pictures)")
+    fmt = output_format(opts.format, source, disc=True, subtitles=opts.subtitles)
+    if opts.skip_start or opts.skip_end:
+        log("    note: DVD titles are converted whole; skip start and end are not used")
+    if opts.subtitles and fmt == "mp4":
+        log("    note: DVD subtitles are pictures, which an MP4 can't hold; choose MKV "
+            "output to keep them")
     vinfo = {"width": v["width"], "height": v["height"], "pix_fmt": v["pix_fmt"],
              "codec_name": v["codec_name"]}
     in_args = dvd_in_args(source, title, info.get("trim", True))
@@ -1309,7 +1499,7 @@ def process_dvd(source, title, outdir, opts, log=print, progress=None):
         if not 1 <= opts.dvd_audio <= len(audio):
             raise ProcessingError(f"title {title} has no audio track {opts.dvd_audio}")
         audio = [audio[opts.dvd_audio - 1]]
-    a_args, _ = audio_args([(c, ch) for c, ch, _lang in audio], log)
+    a_args, _ = audio_args([(c, ch) for c, ch, _lang in audio], log, fmt)
     amap = (["-map", "0:a"] if not opts.dvd_audio else
             ["-map", f"0:a:{opts.dvd_audio - 1}"]) if audio else []
 
@@ -1318,8 +1508,11 @@ def process_dvd(source, title, outdir, opts, log=print, progress=None):
     hevc = opts.codec == "h265"
     if stills and not hevc and not hw:
         enc += ["-tune", "stillimage"]
-    if hevc:
+    if hevc and fmt == "mp4":
         enc += ["-tag:v", "hvc1"]
+    sub_langs = info["subtitles"] if opts.subtitles and fmt == "mkv" else []
+    if sub_langs:
+        log(f"    subtitles: {len(sub_langs)} picture track(s) ({', '.join(sub_langs)}) copied")
     log(f"    picture: {v['width']}x{v['height']} -> {size[0]}x{size[1]}"
         + (f"  ({','.join(filters)})" if filters else "")
         + f", {'H.265' if hevc else 'H.264'} CRF {crf}, preset {speed}"
@@ -1330,9 +1523,9 @@ def process_dvd(source, title, outdir, opts, log=print, progress=None):
     outdir.mkdir(parents=True, exist_ok=True)
     check_space([(outdir, dur * 400_000)])                 # about 3 Mbit/s, generously
     stem = clean_output_name(opts.output_name) or f"{name} - title {title:02d}"
-    dst = unique_path(outdir / f"{stem}.mp4")
-    if opts.output_name and dst.name != f"{stem}.mp4":
-        log(f"    note: {stem}.mp4 already exists, so the result is {dst.name}")
+    dst = unique_path(outdir / f"{stem}.{fmt}")
+    if opts.output_name and dst.name != f"{stem}.{fmt}":
+        log(f"    note: {stem}.{fmt} already exists, so the result is {dst.name}")
     try:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
             meta = Path(tmpname) / "meta.txt"
@@ -1341,10 +1534,15 @@ def process_dvd(source, title, outdir, opts, log=print, progress=None):
                               for i, (a, b) in enumerate(info["chapters"], 1)])
             def convert(encoder):
                 args = [*in_args, "-i", str(source), "-f", "ffmetadata", "-i", str(meta),
-                        "-map", "0:v:0", *amap, "-map_metadata", "1", "-map_chapters", "1",
+                        "-map", "0:v:0", *amap, *(["-map", "0:s"] if sub_langs else []),
+                        "-map_metadata", "1", "-map_chapters", "1",
                         *(["-vf", ",".join(filters)] if filters else []), *encoder,
                         "-fps_mode", "cfr", "-r", v["fps_text"],
-                        "-c:a", "copy", *a_args, "-movflags", "+faststart", str(dst)]
+                        "-c:a", "copy", *a_args,
+                        *(["-c:s", "copy"] if sub_langs else []),
+                        *[x for k, lang in enumerate(sub_langs)
+                          for x in (f"-metadata:s:s:{k}", f"language={lang}")],
+                        *(["-movflags", "+faststart"] if fmt == "mp4" else []), str(dst)]
                 run_ffmpeg_progress(*args, on_time=(lambda t: progress(min(t / dur, 1.0)))
                                     if progress else None)
             try:
@@ -1357,7 +1555,7 @@ def process_dvd(source, title, outdir, opts, log=print, progress=None):
                 cpu, _, _ = encoder_args(vinfo, True, opts.quality, opts.codec, opts.preset)
                 if stills and not hevc:
                     cpu += ["-tune", "stillimage"]
-                if hevc:
+                if hevc and fmt == "mp4":
                     cpu += ["-tag:v", "hvc1"]
                 convert(cpu)
     except BaseException:
@@ -1464,6 +1662,9 @@ def main():
                          "off (default), auto (use it if it works) or nvenc (NVIDIA; says so "
                          "in the log when it can't). Files are a bit larger than the CPU "
                          "encoder's at the same quality. Cuts next to ads always use the CPU")
+    ap.add_argument("--format", choices=FORMATS, default="mp4", metavar="FORMAT",
+                    help="output file type: mp4 (default), mkv (keeps DVD/Blu-ray picture "
+                         "subtitles and DTS audio) or auto (mkv for an .mkv input, else mp4)")
     ap.add_argument("--list-titles", action="store_true",
                     help="DVD: list the titles on the disc and stop")
     ap.add_argument("--title", default="auto", metavar="N",
@@ -1502,7 +1703,7 @@ def main():
                    preset=args.preset, codec=args.codec, max_height=args.max_height,
                    auto_crop=args.auto_crop, deinterlace=args.deinterlace,
                    dvd_audio=args.audio_track, output_name=args.output_name,
-                   hardware=args.hardware)
+                   hardware=args.hardware, format=args.format)
     try:
         clean_output_name(args.output_name)
     except ValueError as e:

@@ -50,9 +50,11 @@ the subfolder layout is kept.
 Also process video files in subfolders of any folder given.
 .TP
 .B \-\-subtitles
-Carry text subtitle tracks into the output, re-timed to match the cuts.
+Carry subtitle tracks into the output, re-timed to match the cuts.
 Each track keeps its language, its name and its default, forced and hearing-impaired flags.
-Picture-based tracks (DVD, Blu-ray) cannot be carried over; each is named in the output.
+Picture-based tracks (DVD, Blu-ray) are carried only into an MKV
+.RB ( \-\-format " mkv)";
+for an MP4 each is named in the output and left out.
 Cues inside a removed advertisement are dropped.
 .TP
 .BI \-\-skip\-start " SEC"
@@ -157,8 +159,22 @@ Lower is better and bigger; each step of about 6 roughly halves or doubles the f
 Without this option a whole H.264 video is encoded at 18 (near-lossless), a whole H.265
 video at 22 (which looks about the same), and the short stretches next to cuts at 14.
 .TP
+.BI \-\-format " FORMAT"
+Output file type:
+.B mp4
+(the default),
+.B mkv
+or
+.BR auto .
+An MKV keeps DVD and Blu-ray picture subtitles (with
+.BR \-\-subtitles )
+and copies DTS audio; an MP4 can hold neither.
+.B auto
+gives an MKV for an .mkv input, and an MP4 for anything else (for a disc, an MKV only if its
+subtitles are wanted).
+.TP
 .BI \-\-output\-name " NAME"
-Name for the output file; \fB.mp4\fR is added.
+Name for the output file; \fB.mp4\fR or \fB.mkv\fR is added.
 Allowed only when exactly one file comes out.
 An existing file is never overwritten: a number is added to the name.
 Without it the name is automatic, such as \(lq\fIname\fR (no ads).mp4\(rq.
@@ -195,7 +211,8 @@ Show a short help text and exit.
 An \fB.iso\fR image, a folder holding \fBVIDEO_TS\fR, or a drive can be given in place of a
 video file.
 Each chosen title is re-encoded to \fIdisc\fR \fB\- title \fINN\fR\fB.mp4\fR, keeping its chapters and
-audio; subtitles on a DVD are pictures and are not carried over.
+audio; subtitles on a DVD are pictures, which only an MKV can hold:
+with \fB\-\-subtitles \-\-format mkv\fR they are copied into the MKV with their languages.
 The crop, scale, codec, preset and quality options apply.
 Discs of still pictures with sound are recognised and encoded at a constant frame rate,
 and timestamp jumps over ten seconds are kept rather than removed.
@@ -243,10 +260,12 @@ Settings of the graphical program (not used by this command).
 Advertisements are recognised by chapter titles, so a file without such chapters is
 skipped.
 .PP
-MKV files are read like MP4 files, and the output is always an MP4.
+MKV files are read like MP4 files, and the output is an MP4 unless \fB\-\-format mkv\fR (or
+\fBauto\fR) is used.
 Video other than H.264 is handled as follows: H.265 is cut on keyframes, and anything else
 (VP9, AV1, ...) is re-encoded as a whole.
-Audio other than AAC, AC-3, E-AC-3, MP3, MP2 and Opus (DTS, FLAC, ...) is converted to AAC.
+Audio other than AAC, AC-3, E-AC-3, MP3, MP2 and Opus (and DTS, for an MKV output) is
+converted to AAC.
 The program says so when it does this.
 .PP
 The chapters other than the advertisements (re-timed to the new video), the file's tags and

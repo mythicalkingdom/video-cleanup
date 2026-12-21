@@ -95,6 +95,31 @@ def run(src, opts=None, outdir=None):
     return kind, detail, "\n".join(lines)
 
 
+def pgs_file(path, cues, x=40, y=280, w=200, h=40):
+    """A PGS subtitle file: a white box on screen from each cue's start to its end."""
+    import struct
+
+    def seg(kind, t, payload):
+        return b"PG" + struct.pack(">IIBH", int(t * 90000), 0, kind, len(payload)) + payload
+    out, n = b"", 0
+    for start, end in cues:
+        rle = (bytes([0x00, 0xC0 | (w >> 8), w & 255, 1]) + b"\x00\x00") * h
+        out += (seg(0x16, start, struct.pack(">HHBHBBBB", 640, 360, 0x10, n, 0x80, 0, 0, 1)
+                    + struct.pack(">HBBHH", 0, 0, 0, x, y))
+                + seg(0x17, start, struct.pack(">BBHHHH", 1, 0, x, y, w, h))
+                + seg(0x14, start, struct.pack(">BB", 0, 0) + bytes([1, 235, 128, 128, 255]))
+                + seg(0x15, start, struct.pack(">HBB", 0, 0, 0xC0)
+                      + struct.pack(">I", len(rle) + 4)[1:] + struct.pack(">HH", w, h) + rle)
+                + seg(0x80, start, b""))
+        out += seg(0x16, end, struct.pack(">HHBHBBBB", 640, 360, 0x10, n + 1, 0, 0, 0, 0)) \
+            + seg(0x80, end, b"")
+        n += 2
+    Path(path).write_bytes(out)
+
+
+PGS_CUES = [(2, 4), (8, 9), (11, 12), (15, 17), (20, 22), (30, 32)]    # (15, 17) spans the ad's end
+
+
 def setUpModule():
     global WORK
     try:
@@ -163,6 +188,27 @@ def setUpModule():
        "-metadata:s:s:2", "language=eng", "-metadata:s:s:2", "title=English SDH",
        "-disposition:s:0", "default", "-disposition:s:1", "forced",
        "-disposition:s:2", "hearing_impaired", str(WORK / "subflags.mkv"))
+    # picture subtitles: a PGS track and a DVD-style track (made from it), the ad at 10-16 s
+    try:
+        pgs_file(WORK / "t.sup", PGS_CUES)
+        ff("-copyts", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=40",
+           "-f", "lavfi", "-i", "sine=f=440:r=44100:d=40", "-i", str(meta),
+           "-i", str(WORK / "t.sup"), "-i", str(WORK / "t.sup"),
+           "-map", "0:v", "-map", "1:a", "-map", "3:s", "-map", "4:s", "-map_metadata", "2",
+           "-map_chapters", "2", "-c:v", "libx264", "-preset", "ultrafast", "-g", "45",
+           "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+           "-c:s:0", "copy", "-c:s:1", "dvdsub",
+           "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", "title=English PGS",
+           "-metadata:s:s:1", "language=spa", "-metadata:s:s:1", "title=Spanish DVD",
+           "-disposition:s:0", "default", "-disposition:s:1", "forced",
+           str(WORK / "picsubs.mkv"))
+    except Exception:
+        (WORK / "picsubs.mkv").unlink(missing_ok=True)            # the tests skip themselves
+    # DTS audio (which an MP4 can't hold) in a Matroska file
+    if has_encoder("dca"):
+        ff("-i", str(WORK / "base.mp4"), "-f", "lavfi", "-i", "sine=f=440:r=48000:d=40",
+           "-map", "0:v", "-map", "1:a", "-map_chapters", "0",
+           "-c:v", "copy", "-c:a", "dca", "-strict", "-2", "-b:a", "384k", str(WORK / "dts.mkv"))
 
 
 def tearDownModule():
@@ -473,6 +519,194 @@ class Subtitles(unittest.TestCase):
     def test_left_out_by_default(self):
         _, out, _ = run(WORK / "subs.mp4", vc.Options(), WORK / "nosub")
         self.assertNotIn("subtitle", [c[0] for c in codecs(out)])
+
+
+class MkvOutput(unittest.TestCase):
+    """Matroska output: DTS audio and picture subtitles (DVD, Blu-ray) carried over."""
+    SHOWN = [(2, 4), (8, 9), (10, 11), (14, 16), (24, 26)]        # PGS captions, as the video plays
+
+    @classmethod
+    def setUpClass(cls):
+        if not (WORK / "picsubs.mkv").exists():
+            raise unittest.SkipTest("could not make the picture-subtitle test file")
+        cls.kind, cls.out, cls.log = run(
+            WORK / "picsubs.mkv", vc.Options(subtitles=True, format="mkv"), WORK / "mkv-out")
+
+    @staticmethod
+    def packet_times(path, k):
+        return [float(x) for x in subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", f"s:{k}", "-show_packets",
+             "-show_entries", "packet=pts_time", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, check=True).stdout.split()]
+
+    @staticmethod
+    def visible(path, k, length=34):
+        """When the caption box is on screen, as [(start, end)]: the track is drawn over a
+        black picture and the box's area measured."""
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=black:s=640x360:r=10:d={length}",
+             "-i", str(path), "-filter_complex",
+             f"[0:v][1:s:{k}]overlay=shortest=0,crop=200:40:40:280,format=gray,scale=1:1",
+             "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+        spans = []
+        for i, value in enumerate(raw):
+            if value > 100:
+                if spans and abs(spans[-1][1] - i / 10) < 1e-6:
+                    spans[-1][1] = (i + 1) / 10
+                else:
+                    spans.append([i / 10, (i + 1) / 10])
+        return spans
+
+    def test_result_is_an_mkv_with_both_tracks(self):
+        self.assertEqual(self.kind, "done")
+        self.assertEqual(self.out.suffix, ".mkv")
+        self.assertEqual([c[1] for c in codecs(self.out)][:2], ["h264", "aac"])
+        subs = [s for s in probe(self.out, "stream=codec_name:stream_tags=language,title"
+                                 ":stream_disposition=default,forced", "s")]
+        self.assertEqual([s["codec_name"] for s in subs], ["hdmv_pgs_subtitle", "dvd_subtitle"])
+        self.assertEqual([s["tags"]["language"] for s in subs], ["eng", "spa"])
+        self.assertEqual([s["tags"]["title"] for s in subs], ["English PGS", "Spanish DVD"])
+        self.assertEqual([s["disposition"]["default"] for s in subs], [1, 0])
+        self.assertEqual([s["disposition"]["forced"] for s in subs], [0, 1])
+        self.assertAlmostEqual(duration(self.out), 34.0, delta=0.1)
+
+    def test_picture_packets_are_cut_and_moved(self):
+        pgs = self.packet_times(self.out, 0)
+        want = [2, 4, 8, 9, 10, 11, 14, 16, 24, 26]       # 10 = the caption that spans the cut
+        self.assertEqual(len(pgs), len(want))
+        for got, expected in zip(pgs, want):
+            self.assertAlmostEqual(got, expected, delta=0.002)
+        dvd = self.packet_times(self.out, 1)
+        for got, expected in zip(dvd, [2, 8, 14, 24]):
+            self.assertAlmostEqual(got, expected, delta=0.002)
+        self.assertEqual(len(dvd), 4)
+
+    def test_captions_appear_when_they_should(self):
+        spans = self.visible(self.out, 0)
+        self.assertEqual(len(spans), len(self.SHOWN), spans)
+        for (a, b), (ea, eb) in zip(spans, self.SHOWN):
+            self.assertAlmostEqual(a, ea, delta=0.15)
+            self.assertAlmostEqual(b, eb, delta=0.15)
+
+    def test_no_caption_is_left_on_screen_by_a_cut(self):
+        # (11, 12) is inside the ad and gone; of the (15, 17) caption only the part after the
+        # ad (10 to 11 in the output) is left, and nothing may show from 11 to 14
+        for a, b in self.visible(self.out, 0):
+            self.assertFalse(b > 11.2 and a < 13.8, (a, b))
+
+    def test_an_mp4_says_how_to_keep_them(self):
+        kind, out, log = run(WORK / "picsubs.mkv", vc.Options(subtitles=True, format="mp4"),
+                             WORK / "mp4-out")
+        self.assertEqual((kind, out.suffix), ("done", ".mp4"))
+        self.assertIn("choose MKV output to keep it", log)
+        self.assertEqual(probe(out, "stream=codec_name", "s"), [])
+
+    def test_whole_video_reencode_keeps_frames_and_captions(self):
+        kind, out, _ = run(WORK / "picsubs.mkv", vc.Options(
+            subtitles=True, format="mkv", reencode=True, preset="ultrafast", output_name="re"),
+            WORK / "mkv-re")
+        self.assertEqual(kind, "done")
+        self.assertEqual(len(frame_times(out)), FRAMES)
+        self.assertEqual(self.packet_times(out, 0), self.packet_times(self.out, 0))
+
+    def test_a_trimmed_start_shows_the_caption_that_was_on_screen(self):
+        kind, out, _ = run(WORK / "picsubs.mkv", vc.Options(
+            remove_ads=False, skip_start=16.5, subtitles=True, format="mkv", output_name="trim"),
+            WORK / "mkv-trim")
+        self.assertEqual(kind, "done")
+        times = self.packet_times(out, 0)
+        # the (15, 17) caption is on screen when the video starts: shown again at 0, cleared
+        # where it ended
+        self.assertAlmostEqual(times[0], 0.0, delta=0.002)
+        self.assertAlmostEqual(times[1], 17 - (40 - duration(out)), delta=0.2)
+
+    def test_dts_is_copied_into_an_mkv_but_not_an_mp4(self):
+        if not (WORK / "dts.mkv").exists():
+            self.skipTest("this ffmpeg has no DTS encoder")
+        _, mkv, log = run(WORK / "dts.mkv", vc.Options(format="mkv", skip_start=3,
+                                                       output_name="dts"), WORK / "dts-out")
+        self.assertEqual(probe(mkv, "stream=codec_name", "a")[0]["codec_name"], "dts")
+        self.assertNotIn("converting it to AAC", log)
+        _, mp4, log = run(WORK / "dts.mkv", vc.Options(format="mp4", skip_start=3,
+                                                       output_name="dts"), WORK / "dts-out")
+        self.assertEqual(probe(mp4, "stream=codec_name", "a")[0]["codec_name"], "aac")
+        self.assertIn("converting it to AAC", log)
+
+    def test_auto_follows_the_source(self):
+        self.assertEqual(vc.output_format("auto", "a.mkv"), "mkv")
+        self.assertEqual(vc.output_format("auto", "a.MKV"), "mkv")
+        self.assertEqual(vc.output_format("auto", "a.mp4"), "mp4")
+        self.assertEqual(vc.output_format("auto", "/dev/sr0", disc=True), "mp4")
+        self.assertEqual(vc.output_format("auto", "disc.iso", disc=True, subtitles=True), "mkv")
+        self.assertEqual(vc.output_format("mkv", "a.mp4"), "mkv")
+        self.assertEqual(vc.output_format("mp4", "a.mkv"), "mp4")
+
+    def test_names_can_end_in_either_extension(self):
+        self.assertEqual(vc.clean_output_name("Movie.MKV"), "Movie")
+        self.assertEqual(vc.clean_output_name("Movie.mp4"), "Movie")
+        _, out, _ = run(WORK / "aac.mkv", vc.Options(format="auto", output_name="Named.mkv"),
+                        WORK / "named-out")
+        self.assertEqual(out.name, "Named.mkv")
+
+    def test_format_on_the_command_line(self):
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "video_cleanup.py"),
+                            str(WORK / "base.mp4"), "--format", "avi"],
+                           capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--format", r.stderr)
+
+
+class PictureSubtitleCutting(unittest.TestCase):
+    """The cutting rules, on packets made up for the purpose."""
+
+    def block(self, shows, state=0x80):
+        """A PGS display set the way Matroska stores it: segments without the PG header."""
+        import struct
+        pcs = struct.pack(">HHBHBBBB", 640, 360, 0x10, 0, state, 0, 0, 1 if shows else 0)
+        pcs += struct.pack(">HBBHH", 0, 0, 0, 0, 0) if shows else b""
+        data = bytes([0x16]) + len(pcs).to_bytes(2, "big") + pcs
+        if shows:
+            data += bytes([0x15, 0, 4, 0, 0, 0, 0xC0])
+        return data + bytes([0x80, 0, 0])
+
+    def test_a_caption_cut_off_by_the_end_of_a_range_is_cleared(self):
+        packets = [(2.0, None, self.block(True)), (12.0, None, self.block(False))]
+        out = vc.cut_picture_packets(packets, [(0, 10), (13, 20)], "hdmv_pgs_subtitle")
+        self.assertEqual([round(t, 3) for t, _, _ in out], [2.0, 10.0])
+        self.assertTrue(vc.pgs_info(out[0][2])[0])
+        self.assertFalse(vc.pgs_info(out[1][2])[0], "the added packet clears the screen")
+
+    def test_a_caption_on_screen_at_the_start_of_a_range_comes_back(self):
+        packets = [(8.0, None, self.block(True)), (14.0, None, self.block(False))]
+        out = vc.cut_picture_packets(packets, [(0, 5), (10, 20)], "hdmv_pgs_subtitle", base=1.0)
+        self.assertEqual([round(t, 3) for t, _, _ in out], [6.0, 10.0])   # shown at 5+1, cleared 9+1
+        self.assertEqual(out[0][2][3 + 7], 0x80, "shown as the start of a new epoch")
+
+    def test_a_cleared_caption_does_not_come_back(self):
+        packets = [(2.0, None, self.block(True)), (4.0, None, self.block(False))]
+        out = vc.cut_picture_packets(packets, [(6, 10)], "hdmv_pgs_subtitle")
+        self.assertEqual(out, [])
+
+    def test_a_partial_update_is_not_shown_on_its_own(self):
+        packets = [(2.0, None, self.block(True, state=0x00))]       # "normal": needs earlier data
+        self.assertEqual(vc.cut_picture_packets(packets, [(5, 9)], "hdmv_pgs_subtitle"), [])
+
+    def test_dvd_subtitles_are_kept_by_start_time_and_shortened_at_the_cut(self):
+        packets = [(1.0, 2.0, b"a"), (9.0, 5.0, b"b"), (11.0, 1.0, b"c"), (20.0, None, b"d")]
+        out = vc.cut_picture_packets(packets, [(0, 10), (15, 30)], "dvd_subtitle")
+        self.assertEqual([(round(t, 3), d, x) for t, d, x in out],
+                         [(1.0, 2.0, b"a"), (9.0, 1.0, b"b"), (15.0, None, b"d")])
+
+    def test_the_small_matroska_file_reads_back(self):
+        path = WORK / "roundtrip.mkv"
+        vc.write_picture_mkv(path, "dvd_subtitle", b"size: 640x360\npalette: 000000\n",
+                             [(1.0, 2.0, b"x" * 40), (3.5, None, b"y" * 20)], "fra")
+        got = subprocess.run(["ffprobe", "-v", "error", "-show_packets", "-show_entries",
+                              "packet=pts_time,size", "-of", "csv=p=0", str(path)],
+                             capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual(got, ["1.000000,40", "3.500000,20"])
+        self.assertEqual(probe(path, "stream=codec_name:stream_tags=language", "s")[0]
+                         ["tags"]["language"], "fra")
 
 
 class Helpers(unittest.TestCase):
@@ -1114,6 +1348,50 @@ class JobDialogs(unittest.TestCase):
             time.sleep(0.02)
         self.assertTrue(any(self.app.tree.set(i, "file") == "margins.mp4"
                             for i in self.app.items))
+
+    def test_output_format_is_chosen_per_job_and_shown_in_the_name_row(self):
+        dlg = self.click(self.a)
+        self.assertEqual(dlg.ext_label.cget("text"), ".mp4")
+        dlg.panel.v_format.set("MKV")
+        self.assertEqual(dlg.ext_label.cget("text"), ".mkv")
+        self.assertIn("(no ads).mkv", dlg.hint.cget("text"))
+        dlg.v_name.set("Film")
+        dlg.save()
+        self.assertEqual(self.app.items[self.a]["opts"].format, "mkv")
+        row = self.app.tree.set(self.a, "options")
+        self.assertIn("MKV", row)
+        self.assertIn("name: Film.mkv", row)
+        self.assertEqual(self.app.items[self.b]["opts"].format, "mp4", "other jobs are unchanged")
+        saved = json.loads(self.g.BATCH_FILE.read_text())["items"][0]
+        self.assertEqual(saved["opts"]["format"], "mkv")
+
+    def test_same_as_source_follows_each_file(self):
+        self.app.add_paths([WORK / "aac.mkv"])
+        mkv = list(self.app.items)[-1]
+        for iid, expected in ((self.a, ".mp4"), (mkv, ".mkv")):
+            dlg = self.click(iid)
+            dlg.panel.v_format.set("Same as source")
+            self.assertEqual(dlg.ext_label.cget("text"), expected)
+            dlg.win.destroy()
+
+    def test_a_dvd_job_can_take_subtitles_into_an_mkv(self):
+        iid = self.app.tree.insert("", "end", values=("Disc - title 2", "DVD", "Queued"))
+        self.app.items[iid] = {"src": Path("disc.iso"), "rel": Path("."), "title": 2,
+                               "opts": vc.Options()}
+        dlg = self.click(iid)
+        self.assertEqual(dlg.ext_label.cget("text"), ".mp4")
+        dlg.panel.v_subs.set(True)
+        dlg.panel.v_format.set("MKV")
+        self.assertEqual(dlg.ext_label.cget("text"), ".mkv")
+        dlg.save()
+        opts = self.app.items[iid]["opts"]
+        self.assertEqual((opts.format, opts.subtitles), ("mkv", True))
+        self.assertIn("subtitles", self.app.tree.set(iid, "options"))
+
+    def test_the_format_is_remembered(self):
+        self.app.panel.v_format.set("MKV")
+        self.app.save_settings()
+        self.assertEqual(self.g.load_settings()["format"], "mkv")
 
     def test_changes_survive_a_restart(self):
         dlg = self.click(self.a)

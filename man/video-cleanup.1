@@ -54,7 +54,14 @@ Tick the box and enter a number of seconds to drop from the start or the end, cu
 the nearest keyframe.
 .TP
 .B Include subtitles
-Carry text subtitles over, re-timed.
+Carry subtitles over, re-timed.
+Picture subtitles (DVD, Blu-ray) need the MKV output format.
+.TP
+.B Output format
+MP4 (the default), MKV, or Same as source (an MKV for an .mkv file, an MP4 for other files).
+An MKV keeps DVD and Blu-ray picture subtitles and DTS audio, which an MP4 can't hold.
+For a DVD title, tick Include subtitles and choose MKV to copy the disc's subtitle tracks.
+The file name box in the job options shows the extension that will be used.
 .TP
 .B Include subfolders
 For folders, also process the subfolders.

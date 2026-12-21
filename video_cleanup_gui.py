@@ -40,8 +40,9 @@ BATCH_FILE = (SETTINGS_FILE.with_name("batch.json") if sys.platform == "win32"
               else Path.home() / ".video_cleanup_batch.json")
 LEGACY_SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"     # from before the rename
 SIDES = ("left", "right", "top", "bottom")
-DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720", "chime": False, "quit_after": False, "hardware": False,
+DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720", "chime": False, "quit_after": False, "hardware": False, "format": "mp4",
             **{f"crop_{side}": "0" for side in SIDES}}
+FORMAT_LABELS = {"mp4": "MP4", "mkv": "MKV", "auto": "Same as source"}
 FILETYPES = [("Video files", "*.mp4 *.m4v *.mov *.mkv"), ("All files", "*.*")]
 PENDING = ("Queued", "Cancelled")           # statuses (or prefixes) that Start will run
 
@@ -280,6 +281,7 @@ class OptionsPanel:
         self.v_subs = tk.BooleanVar(value=False)
         self.v_recursive = tk.BooleanVar(value=False)
         self.v_hw = tk.BooleanVar(value=bool(d.get("hardware", False)))
+        self.v_format = tk.StringVar(value=FORMAT_LABELS.get(d.get("format", "mp4"), "MP4"))
         self.v_deint = tk.StringVar(value="Auto")
         self.v_audio = tk.StringVar(value="All tracks")
         self.cb_keyframe = self.cb_reencode = self.btn_preview = None
@@ -355,8 +357,21 @@ class OptionsPanel:
         self.quality_entry.pack(side=tk.LEFT)
         tk.Label(enc2, text="0-51, lower = better, bigger", font=(ui, 10), fg=MUTED,
                  bg="white").pack(side=tk.LEFT, padx=(8, 0))
+        fmtrow = tk.Frame(opt, bg="white")
+        fmtrow.grid(row=row + 3, column=0, columnspan=4, sticky="w", pady=2)
+        tk.Label(fmtrow, text="Output format", font=(ui, 11), fg=TEXT, bg="white").pack(
+            side=tk.LEFT)
+        ttk.Combobox(fmtrow, textvariable=self.v_format, state="readonly", font=(ui, 11),
+                     width=14, values=(["MP4", "MKV"] if dvd else list(FORMAT_LABELS.values()))
+                     ).pack(side=tk.LEFT, padx=(6, 12))
+        if dvd:
+            ttk.Checkbutton(fmtrow, text="Include subtitles", variable=self.v_subs).pack(
+                side=tk.LEFT, padx=(0, 8))
+        tk.Label(fmtrow, text="MKV keeps DVD and Blu-ray picture subtitles and DTS audio" if not dvd
+                 else "subtitles need MKV (they are pictures)", font=(ui, 10), fg=MUTED,
+                 bg="white").pack(side=tk.LEFT)
         hwrow = tk.Frame(opt, bg="white")
-        hwrow.grid(row=row + 3, column=0, columnspan=4, sticky="w", pady=2)
+        hwrow.grid(row=row + 4, column=0, columnspan=4, sticky="w", pady=2)
         self.cb_hw = ttk.Checkbutton(hwrow, text="Use the graphics card (NVIDIA) to re-encode",
                                      variable=self.v_hw)
         self.cb_hw.pack(side=tk.LEFT, padx=(0, 8))
@@ -365,7 +380,7 @@ class OptionsPanel:
         self.hw_note.pack(side=tk.LEFT)
         if dvd:
             disc = tk.Frame(opt, bg="white")
-            disc.grid(row=row + 4, column=0, columnspan=4, sticky="w", pady=2)
+            disc.grid(row=row + 5, column=0, columnspan=4, sticky="w", pady=2)
             tk.Label(disc, text="Audio", font=(ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
             ttk.Combobox(disc, textvariable=self.v_audio, state="readonly", width=11,
                          font=(ui, 11),
@@ -402,6 +417,10 @@ class OptionsPanel:
             entry.configure(state="normal" if manual else "disabled")
         self.scale_entry.configure(state="normal" if self.v_scale_on.get() else "disabled")
 
+    def format_key(self):
+        """"mp4", "mkv" or "auto" for the Output format box."""
+        return {v: k for k, v in FORMAT_LABELS.items()}.get(self.v_format.get(), "mp4")
+
     def apply_capabilities(self, exact, hevc, hardware=True):
         """Disable what this ffmpeg can't do (re-encoding needs the libx264 encoder)."""
         if not hardware or not exact:
@@ -433,6 +452,7 @@ class OptionsPanel:
         self.v_subs.set(opts.subtitles)
         if self.cb_hw.cget("state") != "disabled":
             self.v_hw.set(opts.hardware != "off")
+        self.v_format.set(FORMAT_LABELS.get(opts.format, "MP4"))
         self.v_reencode.set(opts.reencode)
         self.v_quality_on.set(opts.quality is not None)
         if opts.quality is not None:
@@ -509,10 +529,10 @@ class OptionsPanel:
             preset=None if preset == "default" else preset,
             codec="h265" if self.v_codec.get() == "H.265" else "h264",
             max_height=max_height, auto_crop=self.v_auto.get(),
-            hardware="auto" if self.v_hw.get() else "off",
+            hardware="auto" if self.v_hw.get() else "off", format=self.format_key(),
             **{f"crop_{side}": crop[side] for side in SIDES})
         if self.dvd:
-            fields.update(deinterlace=self.v_deint.get().lower(),
+            fields.update(deinterlace=self.v_deint.get().lower(), subtitles=self.v_subs.get(),
                           dvd_audio=0 if self.v_audio.get() == "All tracks"
                           else int(self.v_audio.get().split()[-1]))
         else:
@@ -563,21 +583,33 @@ class JobDialog:
         self.v_name = tk.StringVar(value=self.item["opts"].output_name)
         entry = ttk.Entry(row, textvariable=self.v_name, font=(ui, 11))
         entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        tk.Label(row, text=".mp4", font=(ui, 11), fg=MUTED, bg="white").pack(side=tk.LEFT,
-                                                                           padx=(4, 0))
+        self.ext_label = tk.Label(row, text=".mp4", font=(ui, 11), fg=MUTED, bg="white")
+        self.ext_label.pack(side=tk.LEFT, padx=(4, 0))
         self.msg = tk.Label(box, text="", font=(ui, 10), fg=RED, bg="white", anchor="w")
         self.msg.pack(fill=tk.X, padx=12, pady=(3, 0))
-        if dvd:
-            example = f"{video_cleanup.dvd_name(self.item['src'])} - title {self.item['title']:02d}.mp4"
-        else:
-            example = f"{Path(self.item['src']).stem} (no ads).mp4"
-        tk.Label(box, text=f"Leave it empty for the automatic name, such as “{example}”. An "
-                 "existing file is never overwritten; a number is added instead.",
-                 font=(ui, 9), fg=MUTED, bg="white", anchor="w", wraplength=640,
-                 justify="left").pack(fill=tk.X, padx=12, pady=(0, 8))
+        self.hint = tk.Label(box, font=(ui, 9), fg=MUTED, bg="white", anchor="w",
+                             wraplength=640, justify="left")
+        self.hint.pack(fill=tk.X, padx=12, pady=(0, 8))
+        self.panel.v_format.trace_add("write", lambda *_: self.show_ext())
+        self.panel.v_subs.trace_add("write", lambda *_: self.show_ext())
+        self.show_ext()
         win.bind("<Escape>", lambda _e: win.destroy())
         win.update_idletasks()
         win.minsize(win.winfo_reqwidth(), win.winfo_reqheight())
+
+    def show_ext(self):
+        """The file type after the name, and the example in the hint, follow the format."""
+        item = self.item
+        ext = video_cleanup.output_format(self.panel.format_key(), item["src"],
+                                          disc=bool(item.get("title")),
+                                          subtitles=self.panel.v_subs.get())
+        self.ext_label.configure(text=f".{ext}")
+        if item.get("title"):
+            example = f"{video_cleanup.dvd_name(item['src'])} - title {item['title']:02d}.{ext}"
+        else:
+            example = f"{Path(item['src']).stem} (no ads).{ext}"
+        self.hint.configure(text=f"Leave it empty for the automatic name, such as “{example}”. "
+                            "An existing file is never overwritten; a number is added instead.")
 
     def preview(self):
         try:
@@ -898,6 +930,7 @@ class App:
         self.settings["codec"] = self.panel.v_codec.get()
         self.settings["preset"] = self.panel.v_preset.get()
         self.settings["hardware"] = bool(self.panel.v_hw.get())
+        self.settings["format"] = self.panel.format_key()
         self.settings["max_height"] = self.panel.v_maxh.get().strip() or DEFAULTS["max_height"]
         for side in SIDES:
             self.settings[f"crop_{side}"] = self.panel.v_crop[side].get().strip() or "0"
@@ -955,6 +988,8 @@ class App:
         if opts.hardware != "off" and (opts.reencode or opts.crop_active or opts.auto_crop
                                        or opts.max_height or opts.codec == "h265"):
             parts.append("graphics card")
+        if opts.format != "mp4":
+            parts.append("MKV" if opts.format == "mkv" else "format like source")
         if opts.preset:
             parts.append(f"preset {opts.preset}")
         if opts.max_height:
@@ -1193,6 +1228,10 @@ class App:
         parts = ["DVD", "H.265" if opts.codec == "h265" else "H.264"]
         if opts.hardware != "off":
             parts.append("graphics card")
+        if opts.format != "mp4":
+            parts.append("MKV" if opts.format == "mkv" else "MKV if subtitles")
+        if opts.subtitles:
+            parts.append("subtitles")
         if opts.preset:
             parts.append(f"preset {opts.preset}")
         if opts.quality is not None:
@@ -1248,7 +1287,9 @@ class App:
         text = self.describe_dvd(opts) if item.get("title") else \
             self.describe(opts, ", subfolders" in old)
         if opts.output_name:
-            text += f"{self.NAME_MARK}{opts.output_name}.mp4"
+            ext = video_cleanup.output_format(opts.format, item["src"], disc=bool(item.get("title")),
+                                              subtitles=opts.subtitles)
+            text += f"{self.NAME_MARK}{opts.output_name}.{ext}"
         self.tree.set(iid, "options", text)
         self.save_batch()
 
