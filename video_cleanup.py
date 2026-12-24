@@ -150,6 +150,8 @@ class Options:
     max_height: int = 0           # scale the whole video down to at most this height (0 = off)
     auto_crop: bool = False       # find the unchanging borders and crop them (re-encodes everything)
     hardware: str = "off"         # whole-video re-encodes: "off", "auto" or "nvenc"
+    marks: list | None = None     # ad spans [[start, end], ...] in seconds that replace the file's
+                                  # own ad chapters (None = use the chapters; [] = remove nothing)
     format: str = "mp4"           # output container: "mp4", "mkv", or "auto" (like the source)
     output_name: str = ""         # name for the output file (without .mp4); "" = automatic
     deinterlace: str = "auto"     # DVD only: "auto" (frames flagged interlaced), "always", "off"
@@ -687,18 +689,86 @@ def find_seams(path, t0, t1):
     return seams
 
 
+def parse_time(text):
+    """Seconds from "83.5", "1:23.5" or "1:02:03.5". Raises ValueError."""
+    parts = text.strip().split(":")
+    if not 1 <= len(parts) <= 3 or not all(parts):
+        raise ValueError(f"not a time: {text!r}")
+    total = 0.0
+    for part in parts:
+        value = float(part)
+        if value < 0 or value != value or value == float("inf"):
+            raise ValueError(f"not a time: {text!r}")
+        total = total * 60 + value
+    return total
+
+
+def format_time(t):
+    """h:mm:ss.s for a time in seconds."""
+    t = max(t, 0.0)
+    tenths = int(round(t * 10))
+    h, rest = divmod(tenths, 36000)
+    m, rest = divmod(rest, 600)
+    return f"{h}:{m:02d}:{rest // 10:02d}.{rest % 10}"
+
+
+def ad_spans(chapters, is_ad):
+    """The ad chapters as [start, end] pairs, adjacent ones joined."""
+    spans = []
+    for s, e, title in sorted(chapters):
+        if is_ad(title):
+            if spans and s - spans[-1][1] < 0.05:
+                spans[-1][1] = max(e, spans[-1][1])
+            else:
+                spans.append([s, e])
+    return spans
+
+
+MARKED_AD = "Advertisement (marked)"        # title given to the spans in Options.marks
+
+
+def clean_marks(marks, duration):
+    """The ad spans as sorted, non-overlapping [start, end] pairs inside the file."""
+    spans = sorted((max(float(a), 0.0), min(float(b), duration)) for a, b in marks)
+    out = []
+    for a, b in spans:
+        if b - a < 0.05:
+            continue
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def apply_marks(chapters, marks, duration):
+    """The chapter list with the given ad spans (titled MARKED_AD) cut out of the file's
+    own chapters. The file's own ad chapters count for nothing then: one outside the spans
+    is kept like the rest. A file without chapters becomes one untitled chapter cut by the
+    spans."""
+    spans = clean_marks(marks, duration)
+    out = []
+    for s, e, title in (chapters or [(0.0, duration, "")]):
+        for a, b in spans:
+            if b <= s or a >= e:
+                continue
+            if a > s:
+                out.append((s, a, title))
+            s = max(s, b)
+            if s >= e:
+                break
+        if e - s > 0.001:
+            out.append((s, e, title))
+    out += [(a, b, MARKED_AD) for a, b in spans]
+    return sorted(out, key=lambda c: (c[0], c[1]))
+
+
 def check_marks(path, chapters, is_ad, duration, window=SEAM_WINDOW, tolerance=SEAM_TOLERANCE):
     """Look at the picture and sound around each place where an ad starts or ends and say
     whether a seam is there. One dict per mark: time, kind ("start" or "end" of the ad),
     state ("ok": a seam within tolerance seconds; "off": a seam in the window but not
     that close; "none": no seam to judge by) and seam ((start, end) of the nearest one)."""
-    spans = []
-    for s, e, title in sorted(chapters):
-        if is_ad(title):
-            if spans and s - spans[-1][1] < 0.05:
-                spans[-1] = (spans[-1][0], max(e, spans[-1][1]))
-            else:
-                spans.append((s, e))
+    spans = ad_spans(chapters, is_ad)
     marks = [(s, "start") for s, _ in spans if s > 0.5] + \
             [(e, "end") for _, e in spans if e < duration - 0.5]
     marks.sort()
@@ -1168,9 +1238,14 @@ def process(src, outdir, opts, log=print, progress=None):
     rx = re.compile(opts.pattern, re.I)
     is_ad = (lambda title: bool(rx.search(title))) if opts.remove_ads else (lambda title: False)
     chapters, duration = get_chapters(src)
+    had_chapters = bool(chapters)
+    if opts.marks is not None and opts.remove_ads:
+        chapters = apply_marks(chapters, opts.marks, duration)
+        is_ad = lambda title: title == MARKED_AD            # noqa: E731
     ads = [(s, e, t) for s, e, t in chapters if is_ad(t)]
     if not ads and not opts.skip_start and not opts.skip_end and not opts.transforms:
-        reason = "no advertisement chapters" if opts.remove_ads else "nothing to do"
+        reason = ("no ads marked" if opts.marks is not None else "no advertisement chapters"
+                  ) if opts.remove_ads else "nothing to do"
         log(f"{src.name}: {reason}, skipping")
         return "skipped", reason
     vinfo = probe_video(src)
@@ -1318,7 +1393,7 @@ def process(src, outdir, opts, log=print, progress=None):
                 n += 1
             # the original's tags, and its chapters minus the ads, shifted to match
             tags = get_tags(src)
-            chapters_out = retime_chapters(chapters, ranges, is_ad)
+            chapters_out = retime_chapters(chapters, ranges, is_ad) if had_chapters else []
             if tags or chapters_out:
                 write_ffmetadata(tmp / "meta.txt", tags, chapters_out)
                 inputs += ["-f", "ffmetadata", "-i", "meta.txt"]

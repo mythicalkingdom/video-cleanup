@@ -569,12 +569,18 @@ class JobDialog:
         app.button(foot, "Use the main window's options", self.use_main,
                    primary=False).pack(side=tk.RIGHT, padx=8)
 
-        report, warn = app.marks_report(iid)
-        if report:
+        self.marks = self.item["opts"].marks
+        if not dvd:
             outer, box = app.section(main, "Ad marks")
             outer.pack(fill=tk.X, pady=(0, 8))
-            tk.Label(box, text=report, font=(ui, 10), fg=AMBER if warn else MUTED, bg="white",
-                     anchor="w", justify="left", wraplength=640).pack(fill=tk.X, padx=12, pady=8)
+            row = tk.Frame(box, bg="white")
+            row.pack(fill=tk.X, padx=12, pady=8)
+            app.button(row, "Review ad breaks…", self.review, primary=False).pack(
+                side=tk.RIGHT, anchor="n", padx=(10, 0))
+            self.marks_label = tk.Label(row, font=(ui, 10), bg="white", anchor="w",
+                                        justify="left", wraplength=500)
+            self.marks_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            self.show_marks()
         outer, box = app.section(main, "Options for this job")
         outer.pack(fill=tk.X, pady=(0, 8))
         self.panel = OptionsPanel(app, box, dvd=dvd, on_preview=None if dvd else self.preview)
@@ -602,6 +608,36 @@ class JobDialog:
         win.bind("<Escape>", lambda _e: win.destroy())
         win.update_idletasks()
         win.minsize(win.winfo_reqwidth(), win.winfo_reqheight())
+
+    def show_marks(self):
+        if self.marks is not None:
+            n = len(self.marks)
+            text = (f"{n} ad break{'s' if n != 1 else ''} chosen by you "
+                    f"({sum(b - a for a, b in self.marks):.0f} s removed); the file's own "
+                    "ad chapters are not used." if n else
+                    "No ad breaks: nothing will be removed (your choice).")
+            self.marks_label.configure(text=text, fg=NAVY)
+        else:
+            text, warn = self.app.marks_report(self.iid)
+            self.marks_label.configure(text=text or "Not checked.", fg=AMBER if warn else MUTED)
+
+    def review(self):
+        item = self.item
+        try:
+            if self.marks is not None:
+                start = self.marks
+            else:
+                rx = re.compile(item["opts"].pattern, re.I)
+                chapters, _ = video_cleanup.get_chapters(item["src"])
+                start = video_cleanup.ad_spans(chapters, lambda t: bool(rx.search(t)))
+            ReviewDialog(self.app, item["src"], start, item["opts"].pattern,
+                         self.set_marks, self.win)
+        except (video_cleanup.ProcessingError, re.error) as e:
+            messagebox.showerror("Review ad breaks", str(e), parent=self.win)
+
+    def set_marks(self, spans):
+        self.marks = spans
+        self.show_marks()
 
     def show_ext(self):
         """The file type after the name, and the example in the hint, follow the format."""
@@ -646,7 +682,7 @@ class JobDialog:
         except ValueError as e:
             self.msg.configure(text=str(e))
             return
-        app.set_job_options(iid, replace(opts, output_name=name))
+        app.set_job_options(iid, replace(opts, output_name=name, marks=self.marks))
         self.win.destroy()
 
 
@@ -913,8 +949,14 @@ class App:
         if item is None or item.get("title"):
             return
         item.pop("marks", None)
+        item.pop("marks_key", None)
         if not item["opts"].remove_ads:
             self.show_marks(iid, "")
+            return
+        if item["opts"].marks is not None:
+            n = len(item["opts"].marks)
+            self.show_marks(iid, f"{n} break{'s' if n != 1 else ''}, yours" if n
+                            else "no breaks, yours")
             return
         try:
             st = Path(item["src"]).stat()
@@ -962,6 +1004,9 @@ class App:
         if result != "error":
             self.marks_cache[key] = result
         item["marks"] = result
+        dlg = self.job_dialog
+        if dlg is not None and dlg.win.winfo_exists() and dlg.iid == iid and dlg.marks is None:
+            self.root.after_idle(dlg.show_marks)           # the open window shows it at once
         if result == "error":
             self.show_marks(iid, "can't check")
         else:
@@ -979,6 +1024,8 @@ class App:
         if item is None or item.get("title"):
             return "", False
         result = item.get("marks")
+        if item["opts"].marks is not None and item["opts"].remove_ads:
+            return "Ad breaks chosen by you.", False
         if result is None:
             return ("Not checked." if not item["opts"].remove_ads else
                     "Still checking the marks against the picture and sound…"), False
@@ -1385,8 +1432,8 @@ class App:
     def set_job_options(self, iid, opts):
         """Store new options for a waiting item and show them in its row."""
         item = self.items[iid]
-        recheck = (opts.remove_ads, opts.pattern) != (item["opts"].remove_ads,
-                                                      item["opts"].pattern)
+        recheck = (opts.remove_ads, opts.pattern, opts.marks) != (
+            item["opts"].remove_ads, item["opts"].pattern, item["opts"].marks)
         item["opts"] = opts
         old = self.tree.set(iid, "options")
         text = self.describe_dvd(opts) if item.get("title") else \
@@ -1739,6 +1786,370 @@ class DvdPicker:
         audio = 0 if self.v_audio.get() == "All tracks" else int(self.v_audio.get().split()[-1])
         if self.app.add_dvd_titles(self.src, chosen, audio, self.v_deint.get().lower()):
             self.win.destroy()
+
+
+class ReviewDialog:
+    """Review and edit where a file's ad breaks are. The breaks start as the file's own ad
+    chapters (or the ones edited earlier); each can be moved, removed or added, with the
+    frames either side of every edge shown so a cut can be checked by eye. "Use these
+    breaks" hands the list back as the job's ad spans."""
+
+    TL_H = 44
+    THUMB_W, STEP_W = 190, 320
+
+    def __init__(self, app, src, breaks, pattern, on_done, parent):
+        self.app, self.src, self.on_done = app, Path(src), on_done
+        self.pattern = pattern
+        self.duration = video_cleanup.get_chapters(self.src)[1]
+        self.breaks = [list(b) for b in breaks]
+        self.tl_w = 820                         # follows the window's width
+        self.pos = 0.0
+        self.sel = None                         # the break being edited (one of self.breaks)
+        self.tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.images = {}
+        self.jobs = queue.Queue()
+        ui = app.ui
+        self.win = win = tk.Toplevel(app.root)
+        win.title("Review ad breaks")
+        win.configure(bg="white")
+        win.transient(parent)
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        main = tk.Frame(win, bg="white")
+        main.pack(fill=tk.BOTH, expand=True, padx=15, pady=(10, 12))
+        head = tk.Frame(main, bg="white")
+        head.pack(fill=tk.X, pady=(0, 6))
+        title = self.src.name
+        tk.Label(head, text=title if len(title) < 60 else title[:57] + "…", font=(ui, 14),
+                 fg=PRIMARY, bg="white").pack(side=tk.LEFT)
+        app.button(head, "Cancel", self.close, primary=False).pack(side=tk.RIGHT)
+        foot = tk.Frame(main, bg="white")
+        foot.pack(side=tk.BOTTOM, fill=tk.X, pady=(10, 0))
+        app.button(foot, "Use these breaks", self.commit).pack(side=tk.RIGHT)
+        self.note = tk.Label(foot, text="", font=(ui, 10), fg=MUTED, bg="white", anchor="w")
+        self.note.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        # -- timeline: click or drag to look at another place in the file
+        self.canvas = tk.Canvas(main, width=self.tl_w, height=self.TL_H, bg="white",
+                                highlightthickness=1, highlightbackground=BORDER)
+        self.canvas.pack(fill=tk.X)
+        self.canvas.bind("<Configure>", self.on_resize)
+        self.canvas.bind("<Button-1>", self.on_timeline)
+        self.canvas.bind("<B1-Motion>", self.on_timeline)
+        self.canvas.bind("<ButtonRelease-1>", lambda e: self.load_browse())
+
+        mid = tk.Frame(main, bg="white")
+        mid.pack(fill=tk.X, pady=(8, 0))
+        # -- left: the frame at the position, and buttons to set a break from it
+        left = tk.Frame(mid, bg="white")
+        left.pack(side=tk.LEFT, anchor="n")
+        self.browse = tk.Label(left, bg="#222222", width=self.STEP_W // 8, height=11)
+        self.browse.pack()
+        self.pos_label = tk.Label(left, text="", font=(ui, 10), fg=MUTED, bg="white")
+        self.pos_label.pack(anchor="w", pady=(3, 0))
+        step = tk.Frame(left, bg="white")
+        step.pack(anchor="w", pady=(2, 0))
+        for text, d in (("−10 s", -10), ("−1 s", -1), ("−0.1", -0.1), ("+0.1", 0.1),
+                        ("+1 s", 1), ("+10 s", 10)):
+            self.small(step, text, lambda d=d: self.move_pos(d)).pack(side=tk.LEFT, padx=(0, 3))
+        here = tk.Frame(left, bg="white")
+        here.pack(anchor="w", pady=(6, 0))
+        app.button(here, "New break from here", self.new_break, primary=False).pack(
+            side=tk.LEFT, padx=(0, 6))
+        app.button(here, "Starts here", lambda: self.set_edge(0, self.pos),
+                   primary=False).pack(side=tk.LEFT, padx=(0, 6))
+        app.button(here, "Ends here", lambda: self.set_edge(1, self.pos),
+                   primary=False).pack(side=tk.LEFT)
+
+        # -- right: the list of breaks
+        right = tk.Frame(mid, bg="white")
+        right.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(14, 0))
+        box = tk.Frame(right, bg="white", highlightthickness=1, highlightbackground=BORDER)
+        box.pack(fill=tk.BOTH, expand=True)
+        self.tree = ttk.Treeview(box, columns=("start", "end", "length"), show="headings",
+                                 selectmode="browse", height=6)
+        for col, text, width in (("start", "Ad starts", 110), ("end", "Ad ends", 110),
+                                 ("length", "Length", 80)):
+            self.tree.heading(col, text=text, anchor="w")
+            self.tree.column(col, width=width, anchor="w")
+        self.tree.pack(fill=tk.BOTH, expand=True)
+        self.tree.bind("<<TreeviewSelect>>", self.on_pick)
+        self.empty = tk.Label(box, text="No ad breaks.\nScrub to where an ad starts\n"
+                              "and press New break from here.", font=(ui, 10), fg=MUTED,
+                              bg="white")
+        buttons = tk.Frame(right, bg="white")
+        buttons.pack(fill=tk.X, pady=(6, 0))
+        app.button(buttons, "Remove break", self.remove_break, primary=False).pack(side=tk.LEFT)
+        app.button(buttons, "Start over", self.start_over, primary=False).pack(
+            side=tk.LEFT, padx=(6, 0))
+
+        # -- the selected break: exact times and the frames on both sides of each edge
+        outer, edit = app.section(main, "Selected break")
+        outer.pack(fill=tk.X, pady=(10, 0))
+        self.edge_vars, self.thumbs, self.edge_hint = [], [], []
+        grid = tk.Frame(edit, bg="white")
+        grid.pack(fill=tk.X, padx=12, pady=8)
+        for col, (label, kept_first) in enumerate((("Ad starts", True), ("Ad ends", False))):
+            f = tk.Frame(grid, bg="white")
+            f.grid(row=0, column=col, sticky="nw", padx=(0, 24))
+            row = tk.Frame(f, bg="white")
+            row.pack(anchor="w")
+            tk.Label(row, text=label, font=(ui, 11), fg=TEXT, bg="white").pack(side=tk.LEFT)
+            var = tk.StringVar()
+            entry = ttk.Entry(row, textvariable=var, width=11, font=(ui, 11))
+            entry.pack(side=tk.LEFT, padx=6)
+            entry.bind("<Return>", lambda e, k=col: self.typed(k))
+            entry.bind("<FocusOut>", lambda e, k=col: self.typed(k))
+            self.edge_vars.append(var)
+            for text, d in (("−1", -1), ("−0.1", -0.1), ("+0.1", 0.1), ("+1", 1)):
+                self.small(row, text, lambda k=col, d=d: self.nudge(k, d)).pack(
+                    side=tk.LEFT, padx=(0, 3))
+            self.small(row, "Snap to gap", lambda k=col: self.snap(k)).pack(
+                side=tk.LEFT, padx=(6, 0))
+            pics = tk.Frame(f, bg="white")
+            pics.pack(anchor="w", pady=(6, 0))
+            pair = []
+            for k, caption in enumerate(("kept" if kept_first else "removed",
+                                         "removed" if kept_first else "kept")):
+                cell = tk.Frame(pics, bg="white")
+                cell.pack(side=tk.LEFT, padx=(0, 8))
+                img = tk.Label(cell, bg="#222222", width=self.THUMB_W // 8, height=6)
+                img.pack()
+                tk.Label(cell, text=f"{'before' if k == 0 else 'after'} the edge: {caption}",
+                         font=(ui, 9), fg=MUTED, bg="white").pack(anchor="w")
+                pair.append(img)
+            self.thumbs.append(pair)
+        self.msg = tk.Label(edit, text="", font=(ui, 10), fg=AMBER, bg="white", anchor="w")
+        self.msg.pack(fill=tk.X, padx=12, pady=(0, 6))
+
+        win.bind("<Escape>", lambda _e: self.close())
+        self.refresh_all()
+        win.update_idletasks()
+        win.minsize(win.winfo_reqwidth(), win.winfo_reqheight())
+        self.poll()
+        win.grab_set()
+        if self.breaks:
+            self.select(self.breaks[0])
+            self.pos = self.breaks[0][0]
+        self.draw()
+        self.load_browse()
+
+    # -- small helpers
+    def small(self, parent, text, command):
+        return tk.Button(parent, text=text, command=command, bg="white", fg=PRIMARY,
+                         activebackground="#f7eaea", activeforeground=PRIMARY,
+                         font=(self.app.ui, 9), relief=tk.FLAT, borderwidth=0, padx=6, pady=2,
+                         cursor="hand2", highlightthickness=1, highlightbackground=BORDER)
+
+    def background(self, work, done):
+        """Run work() in a thread; done(result, error) is called in the window's thread."""
+        def run():
+            try:
+                self.jobs.put((done, work(), None))
+            except Exception as e:                       # shown to the user, never fatal
+                self.jobs.put((done, None, e))
+        threading.Thread(target=run, daemon=True).start()
+
+    def poll(self):
+        if not self.win.winfo_exists():
+            return
+        try:
+            while True:
+                done, result, error = self.jobs.get_nowait()
+                done(result, error)
+        except queue.Empty:
+            pass
+        self.win.after(100, self.poll)
+
+    def frame_image(self, t, width, name):
+        png = Path(self.tmpdir.name) / f"{name}.png"
+        video_cleanup.extract_frame(self.src, min(max(t, 0.0), max(self.duration - 0.05, 0)),
+                                    png, width)
+        img = tk.PhotoImage(file=str(png))
+        self.images[name] = img                          # (a PhotoImage must be kept alive)
+        return img
+
+    # -- timeline
+    def x_of(self, t):
+        return 2 + (self.tl_w - 4) * t / max(self.duration, 0.1)
+
+    def draw(self):
+        c = self.canvas
+        c.delete("all")
+        c.create_rectangle(2, 10, self.tl_w - 2, 30, fill="#eeeeee", outline="")
+        for b in self.breaks:
+            chosen = b is self.sel
+            c.create_rectangle(self.x_of(b[0]), 10, max(self.x_of(b[1]), self.x_of(b[0]) + 2), 30,
+                               fill=PRIMARY, outline=NAVY if chosen else PRIMARY,
+                               width=2 if chosen else 1)
+        x = self.x_of(self.pos)
+        c.create_line(x, 4, x, 36, fill="#0078d4", width=2)
+        c.create_text(4, 38, text="0:00:00", anchor="w", font=(self.app.ui, 8), fill=MUTED)
+        c.create_text(self.tl_w - 4, 38, text=video_cleanup.format_duration(self.duration),
+                      anchor="e", font=(self.app.ui, 8), fill=MUTED)
+        self.pos_label.configure(text=f"At {video_cleanup.format_time(self.pos)}")
+
+    def on_resize(self, event):
+        self.tl_w = max(event.width, 200)
+        self.draw()
+
+    def on_timeline(self, event):
+        self.pos = min(max((event.x - 2) / (self.tl_w - 4), 0.0), 1.0) * self.duration
+        self.draw()
+
+    def move_pos(self, d):
+        self.pos = min(max(self.pos + d, 0.0), self.duration)
+        self.draw()
+        self.load_browse()
+
+    def load_browse(self):
+        try:
+            self.browse.configure(image=self.frame_image(self.pos, self.STEP_W, "browse"),
+                                  width=0, height=0)
+        except (video_cleanup.ProcessingError, tk.TclError) as e:
+            self.msg.configure(text=f"Could not read a frame there: {e}"[:200])
+
+    # -- the list of breaks
+    def refresh_all(self):
+        self.breaks.sort()
+        self.tree.delete(*self.tree.get_children())
+        for i, b in enumerate(self.breaks):
+            self.tree.insert("", "end", iid=str(i), values=(
+                video_cleanup.format_time(b[0]), video_cleanup.format_time(b[1]),
+                f"{b[1] - b[0]:.1f} s"))
+        if self.breaks:
+            self.empty.place_forget()
+        else:
+            self.empty.place(relx=0.5, rely=0.5, anchor="center")
+        total = sum(b[1] - b[0] for b in self.breaks)
+        self.note.configure(text=f"{len(self.breaks)} break(s), {total:.0f} s removed"
+                            if self.breaks else "Nothing will be removed")
+        if self.sel in self.breaks:
+            self.tree.selection_set(str(self.breaks.index(self.sel)))
+        self.fill_edges()
+
+    def on_pick(self, _event=None):
+        sel = self.tree.selection()
+        if sel and int(sel[0]) < len(self.breaks):
+            self.sel = self.breaks[int(sel[0])]
+            self.pos = self.sel[0]
+            self.fill_edges()
+            self.draw()
+            self.load_browse()
+            self.load_edges()
+
+    def select(self, b):
+        self.sel = b
+        self.refresh_all()
+        self.draw()
+        self.load_edges()
+
+    def fill_edges(self):
+        for k, var in enumerate(self.edge_vars):
+            var.set(video_cleanup.format_time(self.sel[k]) if self.sel in self.breaks else "")
+
+    def load_edges(self):
+        """Show the frame 0.1 s before and after each edge of the selected break."""
+        for k in (0, 1):
+            for j, d in enumerate((-0.1, 0.1)):
+                label = self.thumbs[k][j]
+                if self.sel not in self.breaks:
+                    label.configure(image="", width=self.THUMB_W // 8, height=6)
+                    continue
+                try:
+                    label.configure(image=self.frame_image(self.sel[k] + d, self.THUMB_W,
+                                                           f"edge{k}{j}"), width=0, height=0)
+                except (video_cleanup.ProcessingError, tk.TclError):
+                    label.configure(image="", width=self.THUMB_W // 8, height=6)
+
+    # -- editing
+    def new_break(self):
+        end = min(self.pos + 30.0, self.duration)
+        if end - self.pos < 0.5:
+            self.msg.configure(text="Too close to the end of the file for a break.")
+            return
+        b = [self.pos, end]
+        self.breaks.append(b)
+        self.msg.configure(text="")
+        self.select(b)
+
+    def remove_break(self):
+        if self.sel in self.breaks:
+            self.breaks.remove(self.sel)
+            self.sel = self.breaks[0] if self.breaks else None
+            self.select(self.sel)
+
+    def start_over(self):
+        """Back to the file's own ad chapters."""
+        chapters, duration = video_cleanup.get_chapters(self.src)
+        rx = re.compile(self.pattern, re.I)
+        self.breaks = video_cleanup.ad_spans(chapters, lambda t: bool(rx.search(t)))
+        self.sel = self.breaks[0] if self.breaks else None
+        self.select(self.sel)
+
+    def set_edge(self, k, t):
+        if self.sel not in self.breaks:
+            self.msg.configure(text="Pick a break in the list, or make a new one, first.")
+            return
+        t = min(max(t, 0.0), self.duration)
+        other = self.sel[1 - k]
+        if (k == 0 and t > other - 0.1) or (k == 1 and t < other + 0.1):
+            self.msg.configure(text="The break must start before it ends.")
+            self.fill_edges()
+            return
+        self.msg.configure(text="")
+        self.sel[k] = t
+        self.refresh_all()
+        self.draw()
+        self.load_edges()
+
+    def nudge(self, k, d):
+        if self.sel in self.breaks:
+            self.set_edge(k, self.sel[k] + d)
+            self.pos = self.sel[k]
+            self.draw()
+            self.load_browse()
+
+    def typed(self, k):
+        if self.sel not in self.breaks:
+            return
+        try:
+            t = video_cleanup.parse_time(self.edge_vars[k].get())
+        except ValueError:
+            self.msg.configure(text="Type a time such as 1:02:03.5, 62:03 or 3723.5.")
+            return
+        if abs(t - self.sel[k]) > 0.05:
+            self.set_edge(k, t)
+
+    def snap(self, k):
+        """Move an edge to the middle of the nearest black, silent gap within 30 s."""
+        if self.sel not in self.breaks:
+            return
+        b, t = self.sel, self.sel[k]
+        self.msg.configure(text="Looking for a black, silent gap…")
+
+        def done(seams, error):
+            if error is not None or b not in self.breaks:
+                self.msg.configure(text="Could not look for a gap." if error else "")
+                return
+            if not seams:
+                self.msg.configure(text="No black, silent gap within 30 s of this edge.")
+                return
+            best = min(seams, key=lambda x: 0 if x[0] <= t <= x[1]
+                       else min(abs(x[0] - t), abs(x[1] - t)))
+            self.msg.configure(text="")
+            self.sel = b
+            self.set_edge(k, (best[0] + best[1]) / 2)
+        self.background(lambda: video_cleanup.find_seams(
+            self.src, max(t - video_cleanup.SEAM_WINDOW, 0), min(t + video_cleanup.SEAM_WINDOW, self.duration)), done)
+
+    def commit(self):
+        spans = video_cleanup.clean_marks(self.breaks, self.duration)
+        self.on_done([[round(a, 3), round(b, 3)] for a, b in spans])
+        self.close()
+
+    def close(self):
+        self.tmpdir.cleanup()
+        self.win.destroy()
 
 
 class CropPreview:

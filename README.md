@@ -97,6 +97,26 @@ and the message says how far away and where. It takes a few seconds per file and
 
 This is a warning only. Nothing is changed or skipped because of it.
 
+### Reviewing and editing the ad breaks
+
+In the window, click a waiting row and press **Review ad breaks…** to see and change where the
+ads are cut. It works on files with marks (to correct a mark that the check flagged) and on files
+without any (to cut ads by hand):
+
+- The **timeline** shows each break in red. Click or drag on it to look at another place; the
+  frame at that place is shown, with buttons to step by 0.1, 1 or 10 seconds.
+- **New break from here** starts a 30 s break at the current place; **Starts here** and
+  **Ends here** set an edge of the selected break to the current place. **Remove break** deletes
+  one; **Start over** goes back to the file's own ad chapters.
+- For the selected break, the start and end can be typed (`1:02:03.5`, `62:03` or `3723.5`), or
+  moved by 0.1 or 1 second. Under each edge are the frames 0.1 s **before** and **after** it,
+  labelled *kept* or *removed*, so you can see that the film ends and the ad begins exactly there.
+  **Snap to gap** moves the edge to the middle of the nearest black, silent gap within 30 s.
+- **Use these breaks** hands the list to the job. Overlapping breaks are joined. The file's own
+  ad chapters are then **not used** for that job: a break you didn't list stays in, and an
+  empty list removes nothing. Save the job's options to keep it; the choice is remembered with
+  the saved batch.
+
 ### Output names
 
 `<name> (no ads).mp4`, or `<name> (trimmed).mp4` when no ad was removed (only a

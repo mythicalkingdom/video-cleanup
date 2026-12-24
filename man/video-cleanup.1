@@ -64,6 +64,15 @@ Each added file's ad marks are checked against the picture and sound in the back
 "can't verify the marks" when there is nothing to judge by.
 It is only a warning.
 .TP
+.B Review ad breaks...
+(button in a job's options window)
+Opens a window showing where the ads are cut: a timeline with each break, the frame at the
+chosen place, and the frames just before and after each edge of the selected break.
+Breaks can be added, removed, typed or moved by 0.1 or 1 second, and an edge can snap to the
+nearest black, silent gap.
+"Use these breaks" gives the job those spans instead of the file's ad chapters.
+This also lets ads be cut from a file that has no marks.
+.TP
 .B Output format
 MP4 (the default), MKV, or Same as source (an MKV for an .mkv file, an MP4 for other files).
 An MKV keeps DVD and Blu-ray picture subtitles and DTS audio, which an MP4 can't hold.

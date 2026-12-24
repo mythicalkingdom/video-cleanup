@@ -724,6 +724,45 @@ class PictureSubtitleCutting(unittest.TestCase):
                          ["tags"]["language"], "fra")
 
 
+class MarkedAds(unittest.TestCase):
+    """Ad spans given with Options.marks replace the file's own ad chapters."""
+
+    def out(self, name):
+        return WORK / "marked" / name
+
+    def test_marks_cut_where_they_say_and_leave_the_files_own_ad_in(self):
+        kind, dst, _ = run(WORK / "base.mp4", vc.Options(marks=[[20, 26]]), self.out("a"))
+        self.assertEqual(kind, "done")
+        self.assertAlmostEqual(duration(dst), 34, delta=0.2)
+        self.assertEqual([(round(a), round(b), t) for a, b, t in chapters(dst)],
+                         [(0, 10, "Intro"), (10, 16, "Advertisement"), (16, 34, "Main")])
+
+    def test_marks_equal_to_the_chapter_give_the_same_result(self):
+        _, a, _ = run(WORK / "base.mp4", vc.Options(), self.out("b1"))
+        _, b, _ = run(WORK / "base.mp4", vc.Options(marks=[[10, 16]]), self.out("b2"))
+        self.assertAlmostEqual(duration(a), duration(b), delta=0.1)
+        self.assertEqual([t for _, _, t in chapters(a)], [t for _, _, t in chapters(b)])
+
+    def test_a_file_without_chapters_can_be_cut_and_gets_none(self):
+        kind, dst, _ = run(WORK / "full.mp4", vc.Options(marks=[[1, 2]]), self.out("c"))
+        self.assertEqual(kind, "done")
+        self.assertAlmostEqual(duration(dst), 3, delta=0.2)
+        self.assertEqual(chapters(dst), [])
+
+    def test_no_marks_means_nothing_is_removed(self):
+        kind, why, _ = run(WORK / "base.mp4", vc.Options(marks=[]), self.out("d"))
+        self.assertEqual((kind, why), ("skipped", "no ads marked"))
+
+    def test_marks_are_ignored_when_ads_are_kept(self):
+        kind, why, _ = run(WORK / "base.mp4", vc.Options(remove_ads=False, marks=[[20, 26]]),
+                           self.out("e"))
+        self.assertEqual((kind, why), ("skipped", "nothing to do"))
+
+    def test_overlapping_and_out_of_range_spans_are_tidied(self):
+        self.assertEqual(vc.clean_marks([[30, 45], [-3, 2], [1, 5], [10, 10.01]], 40),
+                         [[0.0, 5.0], [30.0, 40.0]])
+
+
 class MarkCheck(unittest.TestCase):
     """Comparing the ad marks with the picture and sound around them."""
 
@@ -1225,6 +1264,81 @@ class JobDialogs(unittest.TestCase):
         self.app.queue_marks(iid)
         self.assertEqual(self.app.marks_report(iid), ("", False))
         self.assertEqual(self.app.tree.set(iid, "marks"), "")
+
+    # -- the review window
+    def review(self, name="seams_early.mp4", breaks=((6, 16),)):
+        self.done = []
+        dlg = self.g.ReviewDialog(self.app, WORK / name, [list(b) for b in breaks],
+                                  vc.DEFAULT_PATTERN, self.done.append, self.root)
+        self.addCleanup(lambda: dlg.win.winfo_exists() and dlg.close())
+        self.root.update()
+        return dlg
+
+    def test_review_nudging_typing_and_committing(self):
+        dlg = self.review()
+        self.assertEqual(dlg.breaks, [[6, 16]])
+        self.assertEqual(dlg.edge_vars[0].get(), "0:00:06.0")
+        dlg.nudge(0, 1)
+        self.assertEqual(dlg.breaks, [[7.0, 16]])
+        dlg.edge_vars[1].set("0:00:15.5")
+        dlg.typed(1)
+        self.assertEqual(dlg.breaks, [[7.0, 15.5]])
+        dlg.edge_vars[0].set("17")
+        dlg.typed(0)
+        self.assertEqual(dlg.breaks, [[7.0, 15.5]], "a break can't start after it ends")
+        self.assertIn("start before it ends", dlg.msg.cget("text"))
+        dlg.edge_vars[0].set("garbage")
+        dlg.typed(0)
+        self.assertIn("Type a time", dlg.msg.cget("text"))
+        dlg.commit()
+        self.assertEqual(self.done, [[[7.0, 15.5]]])
+        self.assertFalse(dlg.win.winfo_exists())
+
+    def test_review_adding_removing_and_starting_over(self):
+        dlg = self.review()
+        dlg.pos = 25.0
+        dlg.new_break()
+        self.assertEqual(dlg.breaks, [[6, 16], [25.0, 40.0]], "30 s, but not past the end")
+        dlg.set_edge(1, 31)
+        dlg.remove_break()
+        self.assertEqual(dlg.breaks, [[6, 16]])
+        dlg.remove_break()
+        dlg.remove_break()
+        self.assertEqual(dlg.breaks, [])
+        dlg.start_over()
+        self.assertEqual(dlg.breaks, [[6, 16]], "back to the file's own ad chapter")
+        dlg.close()
+        self.assertEqual(self.done, [])
+
+    def test_review_snaps_an_edge_to_the_black_silent_gap(self):
+        dlg = self.review()
+        dlg.snap(0)
+        for _ in range(100):
+            self.root.update()
+            if abs(dlg.breaks[0][0] - 6) > 1:
+                break
+            time.sleep(0.1)
+        self.assertAlmostEqual(dlg.breaks[0][0], 10.0, delta=0.6)
+
+    def test_overlapping_breaks_are_joined_when_committed(self):
+        dlg = self.review(breaks=((5, 12), (10, 20)))
+        dlg.commit()
+        self.assertEqual(self.done, [[[5.0, 20.0]]])
+
+    def test_a_job_keeps_the_breaks_chosen_in_the_review(self):
+        dlg = self.click(self.a)
+        self.assertEqual(dlg.marks, None)
+        dlg.set_marks([[20.0, 26.0]])
+        self.assertIn("1 ad break chosen by you", dlg.marks_label.cget("text"))
+        dlg.save()
+        self.assertEqual(self.app.items[self.a]["opts"].marks, [[20.0, 26.0]])
+        self.assertEqual(self.app.tree.set(self.a, "marks"), "1 break, yours")
+        self.assertEqual(self.app.marks_report(self.a), ("Ad breaks chosen by you.", False))
+        import dataclasses
+        saved = json.loads(self.g.BATCH_FILE.read_text())["items"][0]["opts"]["marks"]
+        self.assertEqual(saved, [[20.0, 26.0]])
+        self.assertEqual(dataclasses.asdict(self.app.items[self.a]["opts"])["marks"],
+                         [[20.0, 26.0]])
 
     def test_a_click_opens_a_waiting_row_only(self):
         self.assertIsNone(self.click(self.a, state=0x1), "Shift-click only selects")
