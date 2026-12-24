@@ -40,7 +40,7 @@ BATCH_FILE = (SETTINGS_FILE.with_name("batch.json") if sys.platform == "win32"
               else Path.home() / ".video_cleanup_batch.json")
 LEGACY_SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"     # from before the rename
 SIDES = ("left", "right", "top", "bottom")
-DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720", "chime": False, "quit_after": False, "hardware": False, "format": "mp4",
+DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720", "chime": False, "quit_after": False, "hardware": False, "detect_unmarked": False, "format": "mp4",
             **{f"crop_{side}": "0" for side in SIDES}}
 FORMAT_LABELS = {"mp4": "MP4", "mkv": "MKV", "auto": "Same as source"}
 FILETYPES = [("Video files", "*.mp4 *.m4v *.mov *.mkv"), ("All files", "*.*")]
@@ -577,6 +577,8 @@ class JobDialog:
             row.pack(fill=tk.X, padx=12, pady=8)
             app.button(row, "Review ad breaks…", self.review, primary=False).pack(
                 side=tk.RIGHT, anchor="n", padx=(10, 0))
+            self.btn_find = app.button(row, "Find ads", self.find_ads, primary=False)
+            self.btn_find.pack(side=tk.RIGHT, anchor="n", padx=(10, 0))
             self.marks_label = tk.Label(row, font=(ui, 10), bg="white", anchor="w",
                                         justify="left", wraplength=500)
             self.marks_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
@@ -609,7 +611,15 @@ class JobDialog:
         win.update_idletasks()
         win.minsize(win.winfo_reqwidth(), win.winfo_reqheight())
 
+    def find_ads(self):
+        if self.item.get("detect"):
+            self.app.stop_detect(self.iid)
+        else:
+            self.app.queue_detect(self.iid)
+
     def show_marks(self):
+        self.btn_find.configure(text="Stop looking" if self.item.get("detect") else
+                                "Find ads (minutes)")
         if self.marks is not None:
             n = len(self.marks)
             text = (f"{n} ad break{'s' if n != 1 else ''} chosen by you "
@@ -624,14 +634,19 @@ class JobDialog:
     def review(self):
         item = self.item
         try:
+            hint = ""
             if self.marks is not None:
                 start = self.marks
+            elif item.get("detected") is not None:
+                start = item["detected"]
+                hint = ("Found by looking through the file: a guess. Check the frames at each "
+                        "edge before using it.")
             else:
                 rx = re.compile(item["opts"].pattern, re.I)
                 chapters, _ = video_cleanup.get_chapters(item["src"])
                 start = video_cleanup.ad_spans(chapters, lambda t: bool(rx.search(t)))
             ReviewDialog(self.app, item["src"], start, item["opts"].pattern,
-                         self.set_marks, self.win)
+                         self.set_marks, self.win, hint)
         except (video_cleanup.ProcessingError, re.error) as e:
             messagebox.showerror("Review ad breaks", str(e), parent=self.win)
 
@@ -722,6 +737,7 @@ class App:
         self.batch_size = 0
 
         self.v_chime = tk.BooleanVar(value=bool(self.settings["chime"]))
+        self.v_detect = tk.BooleanVar(value=bool(self.settings["detect_unmarked"]))
         self.v_quit_after = tk.BooleanVar(value=bool(self.settings["quit_after"]))
         self.caps = {"exact": True, "hevc": True, "hardware": True}   # what this ffmpeg can do
         self.v_output = tk.StringVar(value=self.settings["output_dir"])
@@ -857,8 +873,12 @@ class App:
         self.empty_label.place(relx=0.5, rely=0.55, anchor="center")
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<ButtonRelease-1>", self.row_clicked)
-        tk.Label(main, textvariable=self.v_path, font=(self.mono, 9), fg=MUTED, bg="white",
-                 anchor="w").pack(fill=tk.X, pady=(3, 0))
+        under = tk.Frame(main, bg="white")
+        under.pack(fill=tk.X, pady=(3, 0))
+        ttk.Checkbutton(under, text="Look for ads in files without marks (several minutes each)",
+                        variable=self.v_detect).pack(side=tk.RIGHT)
+        tk.Label(under, textvariable=self.v_path, font=(self.mono, 9), fg=MUTED, bg="white",
+                 anchor="w").pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # -- output folder ----------------------------------------------------
         out = tk.Frame(main, bg="white")
@@ -954,9 +974,7 @@ class App:
             self.show_marks(iid, "")
             return
         if item["opts"].marks is not None:
-            n = len(item["opts"].marks)
-            self.show_marks(iid, f"{n} break{'s' if n != 1 else ''}, yours" if n
-                            else "no breaks, yours")
+            self.refresh_marks(iid)
             return
         try:
             st = Path(item["src"]).stat()
@@ -967,7 +985,7 @@ class App:
         if key in self.marks_cache:
             self.marks_arrived(iid, key, self.marks_cache[key])
             return
-        self.show_marks(iid, "checking…")
+        self.refresh_marks(iid)
         self.marks_jobs.put((iid, key))
 
     def marks_worker(self):
@@ -992,6 +1010,11 @@ class App:
                 self.marks_arrived(*self.marks_results.get_nowait())
         except queue.Empty:
             pass
+        try:
+            while True:
+                self.detect_event(*self.detect_events.get_nowait())
+        except queue.Empty:
+            pass
         self.root.after(300, self.poll_marks)
 
     def marks_arrived(self, iid, key, result):
@@ -1007,11 +1030,111 @@ class App:
         dlg = self.job_dialog
         if dlg is not None and dlg.win.winfo_exists() and dlg.iid == iid and dlg.marks is None:
             self.root.after_idle(dlg.show_marks)           # the open window shows it at once
+        self.refresh_marks(iid)
+        if (result != "error" and video_cleanup.marks_summary(result)[0] == "none"
+                and self.v_detect.get() and item.get("detected") is None
+                and item["opts"].marks is None):
+            self.queue_detect(iid)             # the batch option: look for ads unprompted
+
+    def marks_text(self, item):
+        """(text, amber?) for the Ad marks column of a file row."""
+        opts = item["opts"]
+        if not opts.remove_ads:
+            return "", False
+        if opts.marks is not None:
+            n = len(opts.marks)
+            return (f"{n} break{'s' if n != 1 else ''}, yours" if n else "no breaks, yours"), False
+        d = item.get("detect")
+        if d:
+            return {"queued": "waiting to look for ads", "stopping": "stopping…"}.get(
+                d["state"], f"looking for ads… {int(d['frac'] * 100)}%"), False
+        if item.get("detected") is not None:
+            n = len(item["detected"])
+            return (f"{n} break{'s' if n != 1 else ''} found: review" if n
+                    else "no ads found"), n > 0
+        result = item.get("marks")
+        if result is None:
+            return "checking…", False
         if result == "error":
-            self.show_marks(iid, "can't check")
+            return "can't check", False
+        level, text = video_cleanup.marks_summary(result)
+        return text, level == "check"
+
+    def refresh_marks(self, iid):
+        item = self.items.get(iid)
+        if item is None or not self.tree.exists(iid):
+            return
+        text, warn = self.marks_text(item)
+        self.show_marks(iid, text, warn)
+        dlg = self.job_dialog
+        if dlg is not None and dlg.win.winfo_exists() and dlg.iid == iid:
+            dlg.show_marks()
+
+    # -- looking through a whole file for ad breaks (asked for, or the batch option)
+
+    def queue_detect(self, iid):
+        item = self.items.get(iid)
+        if item is None or item.get("title") or item.get("detect"):
+            return
+        stop = threading.Event()
+        item["detect"] = {"state": "queued", "frac": 0.0, "stop": stop}
+        item.pop("detect_error", None)
+        self.refresh_marks(iid)
+        self.detect_jobs.put((iid, stop, str(item["src"])))
+
+    def stop_detect(self, iid):
+        d = self.items.get(iid, {}).get("detect")
+        if d:
+            d["stop"].set()
+            d["state"] = "stopping"
+            self.refresh_marks(iid)
+
+    def detect_worker(self):
+        """Background thread: one whole-file scan at a time (a film takes minutes)."""
+        while True:
+            iid, stop, path = self.detect_jobs.get()
+            if stop.is_set():
+                self.detect_events.put((iid, stop, "stopped", None))
+                continue
+            self.detect_events.put((iid, stop, "running", None))
+            try:
+                duration = video_cleanup.get_chapters(path)[1]
+                breaks = video_cleanup.detect_breaks(
+                    path, duration, stop=stop,
+                    progress=lambda f, iid=iid, stop=stop: self.detect_events.put(
+                        (iid, stop, "progress", f)))
+            except video_cleanup.Cancelled:
+                self.detect_events.put((iid, stop, "stopped", None))
+            except (video_cleanup.ProcessingError, OSError, ValueError, KeyError) as e:
+                self.detect_events.put((iid, stop, "error", str(e)))
+            else:
+                self.detect_events.put((iid, stop, "done", breaks))
+
+    def detect_event(self, iid, stop, kind, value):
+        item = self.items.get(iid)
+        d = item.get("detect") if item else None
+        if d is None or d["stop"] is not stop or not self.tree.exists(iid):
+            return                             # the row went away, or this is an old search
+        name = self.tree.set(iid, "file")
+        if kind == "running":
+            d["state"] = "running"
+        elif kind == "progress":
+            if int(value * 100) != int(d["frac"] * 100):
+                d["frac"] = value
+            else:
+                return
         else:
-            level, text = video_cleanup.marks_summary(result)
-            self.show_marks(iid, text, warn=level == "check")
+            item.pop("detect")
+            if kind == "done":
+                item["detected"] = value
+                self.log_line(f"{name}: {len(value)} likely ad break(s) found; click the row and "
+                              "Review ad breaks to check them" if value else
+                              f"{name}: no likely ad breaks found")
+                self.save_batch()
+            elif kind == "error":
+                item["detect_error"] = value
+                self.log_line(f"{name}: could not look for ads: {value[-200:]}")
+        self.refresh_marks(iid)
 
     def show_marks(self, iid, text, warn=False):
         self.tree.set(iid, "marks", text)
@@ -1026,6 +1149,17 @@ class App:
         result = item.get("marks")
         if item["opts"].marks is not None and item["opts"].remove_ads:
             return "Ad breaks chosen by you.", False
+        d = item.get("detect")
+        if d:
+            return ("Looking through the whole file for ad breaks: "
+                    f"{self.marks_text(item)[0]}. This takes several minutes."), False
+        if item.get("detect_error"):
+            return "Looking for ads failed: " + item["detect_error"][-200:], True
+        if item.get("detected") is not None:
+            n = len(item["detected"])
+            return ((f"{n} likely ad break{'s' if n != 1 else ''} found by looking through the "
+                     "file. Press Review ad breaks to check each one before anything is cut.")
+                    if n else "No likely ad breaks were found by looking through the file."), n > 0
         if result is None:
             return ("Not checked." if not item["opts"].remove_ads else
                     "Still checking the marks against the picture and sound…"), False
@@ -1045,6 +1179,8 @@ class App:
         self.marks_cache = {}                  # (path, size, mtime, pattern) -> check result
         self.marks_jobs, self.marks_results = queue.Queue(), queue.Queue()
         threading.Thread(target=self.marks_worker, daemon=True).start()
+        self.detect_jobs, self.detect_events = queue.Queue(), queue.Queue()
+        threading.Thread(target=self.detect_worker, daemon=True).start()
         self.root.after(300, self.poll_marks)
         threading.Thread(target=lambda: self.hw_probe.put(
             bool(video_cleanup.hardware_encoders())), daemon=True).start()
@@ -1073,6 +1209,7 @@ class App:
         self.settings["skip_end"] = self.panel.v_end.get().strip() or DEFAULTS["skip_end"]
         self.settings["quality"] = self.panel.v_quality.get().strip() or DEFAULTS["quality"]
         self.settings["chime"] = bool(self.v_chime.get())
+        self.settings["detect_unmarked"] = bool(self.v_detect.get())
         self.settings["quit_after"] = bool(self.v_quit_after.get())
         self.settings["codec"] = self.panel.v_codec.get()
         self.settings["preset"] = self.panel.v_preset.get()
@@ -1167,7 +1304,7 @@ class App:
             entries.append({"src": str(item["src"]), "rel": str(item["rel"]),
                             "title": item.get("title"), "duration": item.get("duration"),
                             "name": self.tree.set(iid, "file"),
-                            "opts": asdict(item["opts"]),
+                            "opts": asdict(item["opts"]), "detected": item.get("detected"),
                             "desc": self.tree.set(iid, "options"),
                             "status": status if status.startswith("Failed") else "Queued"})
         try:
@@ -1206,6 +1343,8 @@ class App:
                                    "title": title}
                 if e.get("duration"):
                     self.items[iid]["duration"] = float(e["duration"])
+                if isinstance(e.get("detected"), list):
+                    self.items[iid]["detected"] = e["detected"]
                 if not failed:
                     self.queue_marks(iid)
                 restored += 1
@@ -1486,6 +1625,7 @@ class App:
 
     def remove_selected(self):
         for iid in self.tree.selection():
+            self.stop_detect(iid)
             self.tree.delete(iid)
             self.items.pop(iid, None)
         self.update_summary()
@@ -1493,6 +1633,7 @@ class App:
 
     def clear_all(self):
         for iid in list(self.items):
+            self.stop_detect(iid)
             self.tree.delete(iid)
         self.items.clear()
         self.update_summary()
@@ -1696,6 +1837,8 @@ class App:
             self.root.after(2200 if chimed else 0, self.root.destroy)
 
     def on_close(self):
+        for iid in list(self.items):
+            self.stop_detect(iid)
         self.save_settings()
         self.save_batch()
         if self.running:
@@ -1797,7 +1940,7 @@ class ReviewDialog:
     TL_H = 44
     THUMB_W, STEP_W = 190, 320
 
-    def __init__(self, app, src, breaks, pattern, on_done, parent):
+    def __init__(self, app, src, breaks, pattern, on_done, parent, hint=""):
         self.app, self.src, self.on_done = app, Path(src), on_done
         self.pattern = pattern
         self.duration = video_cleanup.get_chapters(self.src)[1]
@@ -1918,7 +2061,7 @@ class ReviewDialog:
                          font=(ui, 9), fg=MUTED, bg="white").pack(anchor="w")
                 pair.append(img)
             self.thumbs.append(pair)
-        self.msg = tk.Label(edit, text="", font=(ui, 10), fg=AMBER, bg="white", anchor="w")
+        self.msg = tk.Label(edit, text=hint, font=(ui, 10), fg=AMBER, bg="white", anchor="w")
         self.msg.pack(fill=tk.X, padx=12, pady=(0, 6))
 
         win.bind("<Escape>", lambda _e: self.close())

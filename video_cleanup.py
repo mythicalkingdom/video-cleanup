@@ -15,6 +15,7 @@ Usage:
                  [--list-titles] [--title N|N,N|all] [--audio-track N]
                  [--deinterlace auto|off|always]
                  [--reencode] [--quality CRF] [-p PATTERN] [--dry-run] [--check-marks]
+                 [--detect] [--cut START-END]
 
 INPUT is a video file, or a folder (video files directly inside it; with -r also all
 subfolders). Output is written as "<name> (no ads).mp4" (or "<name> (trimmed).mp4"
@@ -761,6 +762,122 @@ def apply_marks(chapters, marks, duration):
             out.append((s, e, title))
     out += [(a, b, MARKED_AD) for a, b in spans]
     return sorted(out, key=lambda c: (c[0], c[1]))
+
+
+# ---------------------------------------------------------------- finding ad breaks
+
+SCENE_CUT = 0.25          # frame-to-frame change (0-1) counted as a cut in the picture
+MIN_BREAK, MAX_BREAK = 15.0, 420.0      # seconds: shorter or longer stretches are not breaks
+
+
+def scan_file(path, duration, progress=None, stop=None):
+    """One pass over the whole file (several minutes for a film: it decodes every frame, at
+    about 20 times real time for 720p). Returns (seams, cuts): the black and silent
+    stretches as (start, end), and the times of the cuts in the picture. progress(fraction)
+    is called as it goes; set the stop event to give up (raises Cancelled)."""
+    has_audio = bool(audio_streams(path))
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpname:
+        tmp = Path(tmpname)
+        vf = ("scale=320:180,blackdetect=d=0.04:pix_th=0.12,scale=160:90,"
+              f"select='gt(scene,{SCENE_CUT})',"
+              "metadata=print:key=lavfi.scene_score:file=scenes.txt")
+        cmd = [find_tool("ffmpeg") or "ffmpeg", "-hide_banner", "-nostdin", "-nostats",
+               "-v", "info", "-y", "-progress", "pipe:1", "-i", str(Path(path).absolute()),
+               "-vf", vf]
+        if has_audio:
+            cmd += ["-af", "silencedetect=n=-45dB:d=0.12"]
+        cmd += ["-f", "null", "-"]
+        with open(tmp / "log.txt", "w", encoding="utf-8") as logfile:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=logfile, text=True,
+                                 encoding="utf-8", errors="replace",
+                                 stdin=subprocess.DEVNULL, cwd=tmp, **_NO_WINDOW)
+            _watch(p)
+            for line in p.stdout:
+                if stop is not None and stop.is_set():
+                    p.kill()
+                    p.wait()
+                    p.stdout.close()
+                    raise Cancelled()
+                key, _, value = line.strip().partition("=")
+                if key == "out_time_us" and progress and duration > 0:
+                    try:
+                        progress(min(int(value) / 1e6 / duration, 1.0))
+                    except ValueError:
+                        pass
+            code = p.wait()
+            p.stdout.close()
+        _check_cancel()
+        if progress and not code:
+            progress(1.0)
+        log = (tmp / "log.txt").read_text(encoding="utf-8", errors="replace").replace("\r", "\n")
+        if code:
+            raise ProcessingError("ffmpeg failed: " + log.strip()[-600:])
+        scenes = tmp / "scenes.txt"
+        cuts = [float(m.group(1)) for m in re.finditer(
+            r"pts_time:([\d.]+)", scenes.read_text(errors="replace") if scenes.exists() else "")]
+    black = [(float(a), float(b)) for a, b in
+             re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", log)]
+    if not has_audio:
+        return black, cuts
+    silent, start = [], None
+    for line in log.splitlines():
+        m = re.search(r"silence_start: (-?[\d.]+)", line)
+        if m:
+            start = max(float(m.group(1)), 0.0)
+        m = re.search(r"silence_end: ([\d.]+)", line)
+        if m and start is not None:
+            silent.append((start, float(m.group(1))))
+            start = None
+    seams = []
+    for bs, be in black:
+        for ss, se in silent:
+            if ss <= be + 1 and se >= bs - 1:
+                seams.append((min(bs, ss), max(be, se)))
+                break
+    return seams, cuts
+
+
+def find_breaks(seams, cuts, duration, gap_fill=45.0):
+    """Likely ad breaks as [start, end] pairs. The file is cut into stretches at the middle
+    of every black, silent seam; a stretch whose picture cuts much faster than the file's
+    usual rate (ads change shot every second or two, films every ten or so) is ad-like;
+    neighbouring ad-like stretches are joined, and a short ordinary stretch between two is
+    taken in. Stretches that come out shorter than MIN_BREAK or longer than MAX_BREAK are
+    dropped (the file's start and end are exempt: a pre-roll can be short)."""
+    if duration <= 0:
+        return []
+    bounds = [0.0] + sorted((a + b) / 2 for a, b in seams) + [duration]
+    bounds = [b for i, b in enumerate(bounds) if i == 0 or b - bounds[i - 1] > 0.5]
+    if bounds[-1] != duration:
+        bounds.append(duration)
+    segs = [(bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1)]
+
+    def rate(a, b):                                  # cuts per 10 s
+        return sum(1 for c in cuts if a <= c < b) / max(b - a, 1.0) * 10
+
+    windows = sorted(rate(t, t + 60) for t in range(0, max(int(duration) - 60, 1), 30))
+    usual = windows[len(windows) // 2] if windows else 0.0
+    threshold = max(3.5, 2.5 * usual)
+    flags = [rate(a, b) >= threshold for a, b in segs]
+    for i in range(1, len(segs) - 1):
+        if not flags[i] and flags[i - 1] and flags[i + 1] and segs[i][1] - segs[i][0] < gap_fill:
+            flags[i] = True
+    out = []
+    for (a, b), ad in zip(segs, flags):
+        if ad:
+            if out and abs(out[-1][1] - a) < 0.01:
+                out[-1][1] = b
+            else:
+                out.append([a, b])
+    return [[round(a, 2), round(b, 2)] for a, b in out
+            if MIN_BREAK <= b - a <= MAX_BREAK
+            or (a < 1 and b - a >= 3) or (b > duration - 1 and b - a >= MIN_BREAK)]
+
+
+def detect_breaks(path, duration, progress=None, stop=None):
+    """Scan the file and return the likely ad breaks (see find_breaks)."""
+    seams, cuts = scan_file(path, duration, progress, stop)
+    return find_breaks(seams, cuts, duration)
 
 
 def check_marks(path, chapters, is_ad, duration, window=SEAM_WINDOW, tolerance=SEAM_TOLERANCE):
@@ -1769,6 +1886,19 @@ def gather_inputs(paths, recursive=False):
     return items
 
 
+def cut_span(text):
+    """argparse type for --cut: "START-END" in seconds or h:mm:ss."""
+    start, dash, end = text.partition("-")
+    try:
+        a, b = parse_time(start), parse_time(end)
+    except ValueError:
+        a = b = -1.0
+    if not dash or b <= a or a < 0:
+        raise argparse.ArgumentTypeError(f"{text!r}: use START-END, such as 1010-1146.5 or "
+                                         "16:50-19:06 (the end after the start)")
+    return [a, b]
+
+
 def crf_value(text):
     value = int(text)
     if not 0 <= value <= 51:
@@ -1847,6 +1977,16 @@ def main():
     ap.add_argument("--format", choices=FORMATS, default="mp4", metavar="FORMAT",
                     help="output file type: mp4 (default), mkv (keeps DVD/Blu-ray picture "
                          "subtitles and DTS audio) or auto (mkv for an .mkv input, else mp4)")
+    ap.add_argument("--detect", action="store_true",
+                    help="don't cut anything: look through each whole file for likely ad breaks "
+                         "(black, silent seams around stretches of fast shot changes) and print "
+                         "them as --cut options. Takes several minutes for a film. A guess: "
+                         "check it (the window's Review ad breaks shows the frames) before "
+                         "cutting")
+    ap.add_argument("--cut", action="append", default=[], metavar="START-END", type=cut_span,
+                    help="remove this stretch (times as seconds or h:mm:ss, such as "
+                         "--cut 1010-1146.5 or --cut 16:50-19:06); repeat for more. Replaces "
+                         "the file's own ad chapters, so use it for one file")
     ap.add_argument("--check-marks", action="store_true",
                     help="don't cut anything: look at the picture and sound around each ad "
                          "mark and say whether a black, silent seam is there (a mark that "
@@ -1889,7 +2029,8 @@ def main():
                    preset=args.preset, codec=args.codec, max_height=args.max_height,
                    auto_crop=args.auto_crop, deinterlace=args.deinterlace,
                    dvd_audio=args.audio_track, output_name=args.output_name,
-                   hardware=args.hardware, format=args.format)
+                   hardware=args.hardware, format=args.format,
+                   marks=args.cut or None)
     try:
         clean_output_name(args.output_name)
     except ValueError as e:
@@ -1913,6 +2054,40 @@ def main():
     if args.output_name and not args.list_titles and len(items) + len(discs) > 1:
         sys.exit("error: --output-name needs exactly one file to come out")
     ok = True
+    if args.cut and len(items) + len(discs) != 1:
+        sys.exit("error: --cut needs exactly one file")
+    if args.cut and discs:
+        sys.exit("error: --cut is for files, not discs")
+    if args.detect:
+        for disc in discs:
+            print(f"{dvd_name(disc)}: a disc has no ad breaks to look for")
+        for src, _rel in items:
+            try:
+                duration = get_chapters(src)[1]
+                last = [-1]
+
+                def show(f, name=src.name):
+                    if sys.stderr.isatty() and int(f * 100) != last[0]:
+                        last[0] = int(f * 100)
+                        print(f"\r{name}: looking for ads... {last[0]}%", end="",
+                              file=sys.stderr, flush=True)
+                breaks = detect_breaks(src, duration, show)
+                if sys.stderr.isatty():
+                    print("\r" + " " * 70 + "\r", end="", file=sys.stderr)
+            except ProcessingError as e:
+                print(f"{src.name}: failed: {e}", file=sys.stderr)
+                ok = False
+                continue
+            if not breaks:
+                print(f"{src.name}: no likely ad breaks found")
+                continue
+            total = sum(b - a for a, b in breaks)
+            print(f"{src.name}: {len(breaks)} likely ad break{'s' if len(breaks) != 1 else ''} "
+                  f"({total:.0f} s):")
+            for a, b in breaks:
+                print(f"  {format_time(a)} - {format_time(b)}  ({b - a:.0f} s)")
+            print("  to cut them: " + " ".join(f"--cut {a:.1f}-{b:.1f}" for a, b in breaks))
+        sys.exit(0 if ok else 1)
     if args.check_marks:
         for disc in discs:
             print(f"{dvd_name(disc)}: a disc has no ad marks to check")

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -161,6 +162,22 @@ def setUpModule():
                      .replace("START=10000", "START=6000"))
     ff("-i", str(WORK / "seams.mp4"), "-i", str(early), "-map", "0", "-map_metadata", "1",
        "-map_chapters", "1", "-c", "copy", str(WORK / "seams_early.mp4"))
+    # 80 s: a calm film for 20 s, an ad (a new colour every second) for 20 s, the film again;
+    # a black, silent 0.6 s at each seam (19.7-20.3 s and 39.7-40.3 s)
+    cols = ["0xff0000", "0x00ff00", "0x0000ff", "0xffff00", "0xff00ff", "0x00ffff", "0xffffff",
+            "0x808080", "0xff8000", "0x8000ff"]
+    ins = ["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=20"]
+    for i in range(20):
+        ins += ["-f", "lavfi", "-i", f"color=c={cols[i % 10]}:s=320x180:r=30:d=1"]
+    ins += ["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=40",
+            "-f", "lavfi", "-i", "sine=f=440:r=44100:d=80"]
+    seam = "between(t,19.7,20.3)+between(t,39.7,40.3)"
+    ff(*ins, "-filter_complex",
+       "".join(f"[{i}:v]" for i in range(22)) + "concat=n=22:v=1:a=0,"
+       f"drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='{seam}'[v];"
+       f"[22:a]volume=0:enable='{seam}'[a]", "-map", "[v]", "-map", "[a]",
+       "-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-pix_fmt", "yuv420p",
+       "-c:a", "aac", str(WORK / "adbreak.mp4"))
     # a picture of changing noise inside static grey margins: 80 px each side
     ff("-f", "lavfi", "-i", "color=black:s=480x360:r=30:d=8,noise=alls=100:allf=t,"
        "pad=640:360:80:0:color=0x303030", "-f", "lavfi", "-i", "sine=f=330:r=44100:d=8",
@@ -763,6 +780,71 @@ class MarkedAds(unittest.TestCase):
                          [[0.0, 5.0], [30.0, 40.0]])
 
 
+class FindingBreaks(unittest.TestCase):
+    """Looking through a whole file for ad breaks."""
+
+    def test_a_stretch_of_fast_cuts_between_two_seams_is_found(self):
+        steps = []
+        breaks = vc.detect_breaks(WORK / "adbreak.mp4", 80.0, progress=steps.append)
+        self.assertEqual(len(breaks), 1, breaks)
+        self.assertAlmostEqual(breaks[0][0], 20.0, delta=0.6)
+        self.assertAlmostEqual(breaks[0][1], 40.0, delta=0.6)
+        self.assertTrue(steps and steps[-1] > 0.9)
+
+    def test_a_calm_film_has_no_breaks(self):
+        self.assertEqual(vc.detect_breaks(WORK / "seams.mp4", 40.0), [])
+
+    def test_the_scan_can_be_stopped(self):
+        stop = threading.Event()
+        stop.set()
+        with self.assertRaises(vc.Cancelled):
+            vc.scan_file(WORK / "adbreak.mp4", 80.0, stop=stop)
+
+    def test_the_rule_on_made_up_measurements(self):
+        film_cuts = [i * 10.0 for i in range(1, 60)]                 # a cut every 10 s
+        ad_cuts = [200 + i * 1.5 for i in range(40)]                 # a cut every 1.5 s
+        seams = [(199.5, 200.5), (260.0, 261.0)]
+        self.assertEqual(vc.find_breaks(seams, sorted(film_cuts + ad_cuts), 600.0),
+                         [[200.0, 260.5]])
+        self.assertEqual(vc.find_breaks(seams, film_cuts, 600.0), [], "no fast cuts, no break")
+        self.assertEqual(vc.find_breaks([(100, 101)], film_cuts + [100 + i * 1.5 for i in range(6)],
+                                        600.0), [], "a short flurry is not a break")
+        self.assertEqual(vc.find_breaks([], [], 0), [])
+
+    def test_a_short_film_stretch_between_two_ad_stretches_is_taken_in(self):
+        fast = lambda a, b: [a + i * 1.5 for i in range(int((b - a) / 1.5))]    # noqa: E731
+        cuts = fast(100, 160) + fast(190, 250)           # 30 s of calm between the two
+        seams = [(99.5, 100.5), (159.5, 160.5), (189.5, 190.5), (249.5, 250.5)]
+        self.assertEqual(vc.find_breaks(seams, cuts, 600.0), [[100.0, 250.0]])
+
+    def test_the_command_line_prints_cut_options_and_cut_uses_them(self):
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "video_cleanup.py"), "--detect",
+                            "adbreak.mp4"], capture_output=True, text=True, cwd=WORK)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("1 likely ad break (20 s)", r.stdout)
+        self.assertRegex(r.stdout, r"--cut 20\.\d-40\.\d")
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "video_cleanup.py"), "--cut", "20-40",
+                            "-o", "cli-cut", "--preset", "ultrafast", "adbreak.mp4"],
+                           capture_output=True, text=True, cwd=WORK)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertAlmostEqual(duration(WORK / "cli-cut" / "adbreak (no ads).mp4"), 60, delta=0.3)
+
+    def test_cut_wants_one_file_and_a_sensible_span(self):
+        for args in (["--cut", "5-3", "adbreak.mp4"], ["--cut", "abc", "adbreak.mp4"],
+                     ["--cut", "1-2", "adbreak.mp4", "base.mp4"]):
+            r = subprocess.run([sys.executable, "-I", str(ROOT / "video_cleanup.py"), *args],
+                               capture_output=True, text=True, cwd=WORK)
+            self.assertNotEqual(r.returncode, 0, args)
+
+    def test_times_are_read_and_shown(self):
+        self.assertEqual(vc.cut_span("16:50-19:06.5"), [1010.0, 1146.5])
+        self.assertEqual([vc.format_time(t) for t in (0, 83.5, 3723.55)],
+                         ["0:00:00.0", "0:01:23.5", "1:02:03.6"])
+        for bad in ("", "x", "1::2", "-3", "1:2:3:4"):
+            with self.assertRaises(ValueError):
+                vc.parse_time(bad)
+
+
 class MarkCheck(unittest.TestCase):
     """Comparing the ad marks with the picture and sound around them."""
 
@@ -1339,6 +1421,91 @@ class JobDialogs(unittest.TestCase):
         self.assertEqual(saved, [[20.0, 26.0]])
         self.assertEqual(dataclasses.asdict(self.app.items[self.a]["opts"])["marks"],
                          [[20.0, 26.0]])
+
+    # -- looking through a whole file for ads
+    def wait_for(self, iid, wanted, tries=300):
+        for _ in range(tries):
+            self.root.update()
+            text = self.app.tree.set(iid, "marks")
+            if wanted(text):
+                return text
+            time.sleep(0.05)
+        self.fail(f"the row stayed at {self.app.tree.set(iid, 'marks')!r}")
+
+    def add_adbreak(self):
+        self.app.add_paths([WORK / "adbreak.mp4"])
+        return list(self.app.items)[-1]
+
+    def test_find_ads_fills_the_row_and_the_review_starts_from_it(self):
+        iid = self.add_adbreak()
+        self.wait_for(iid, lambda t: t == "no ad marks")
+        dlg = self.click(iid)
+        self.assertEqual(dlg.btn_find.cget("text"), "Find ads (minutes)")
+        dlg.find_ads()
+        self.assertEqual(self.app.items[iid]["detect"]["state"], "queued")
+        self.assertEqual(dlg.btn_find.cget("text"), "Stop looking")
+        self.assertEqual(self.wait_for(iid, lambda t: "found" in t), "1 break found: review")
+        self.assertIn("warn", self.app.tree.item(iid, "tags"))
+        self.assertIn("1 likely ad break found", self.app.marks_report(iid)[0])
+        self.assertEqual(dlg.btn_find.cget("text"), "Find ads (minutes)")
+        self.assertIn("1 likely ad break found", dlg.marks_label.cget("text"))
+        found = self.app.items[iid]["detected"]
+        self.assertAlmostEqual(found[0][0], 20.0, delta=0.6)
+        saved = json.loads(self.g.BATCH_FILE.read_text())["items"][-1]
+        self.assertEqual(saved["detected"], found, "kept with the saved batch")
+        dlg.review()
+        rv = [w for w in self.root.winfo_children()
+              if isinstance(w, self.tk.Toplevel) and w.title() == "Review ad breaks"][0]
+        self.assertTrue(rv.winfo_exists())
+        rv.destroy()
+        self.assertIsNone(self.app.items[iid]["opts"].marks, "nothing is cut until it is accepted")
+
+    def test_the_batch_option_looks_for_ads_in_files_without_marks_only(self):
+        self.app.v_detect.set(True)
+        iid = self.add_adbreak()
+        self.assertEqual(self.wait_for(iid, lambda t: "found" in t), "1 break found: review")
+        self.assertIsNone(self.app.items[self.a].get("detect"), "a file with marks is left alone")
+        self.assertIsNone(self.app.items[self.a].get("detected"))
+
+    def test_without_the_batch_option_nothing_is_scanned_unasked(self):
+        iid = self.add_adbreak()
+        self.wait_for(iid, lambda t: t == "no ad marks")
+        for _ in range(20):
+            self.root.update()
+            time.sleep(0.05)
+        self.assertIsNone(self.app.items[iid].get("detect"))
+        self.assertEqual(self.app.tree.set(iid, "marks"), "no ad marks")
+
+    def test_a_search_can_be_stopped(self):
+        iid = self.add_adbreak()
+        self.wait_for(iid, lambda t: t == "no ad marks")
+        self.app.queue_detect(iid)
+        self.app.stop_detect(iid)
+        self.assertEqual(self.app.tree.set(iid, "marks"), "stopping…")
+        self.wait_for(iid, lambda t: t == "no ad marks")
+        self.assertIsNone(self.app.items[iid].get("detected"))
+
+    def test_removing_a_row_stops_its_search(self):
+        iid = self.add_adbreak()
+        self.wait_for(iid, lambda t: t == "no ad marks")
+        self.app.queue_detect(iid)
+        stop = self.app.items[iid]["detect"]["stop"]
+        self.app.tree.selection_set(iid)
+        self.app.remove_selected()
+        self.assertTrue(stop.is_set())
+
+    def test_accepting_the_found_breaks_makes_them_the_jobs_cut(self):
+        iid = self.add_adbreak()
+        self.wait_for(iid, lambda t: t == "no ad marks")
+        self.app.queue_detect(iid)
+        self.wait_for(iid, lambda t: "found" in t)
+        dlg = self.click(iid)
+        dlg.set_marks(self.app.items[iid]["detected"])
+        dlg.save()
+        self.assertEqual(self.app.tree.set(iid, "marks"), "1 break, yours")
+        kind, dst, _ = run(WORK / "adbreak.mp4", self.app.items[iid]["opts"], WORK / "gui-found")
+        self.assertEqual(kind, "done")
+        self.assertAlmostEqual(duration(dst), 60, delta=0.8)
 
     def test_a_click_opens_a_waiting_row_only(self):
         self.assertIsNone(self.click(self.a, state=0x1), "Shift-click only selects")

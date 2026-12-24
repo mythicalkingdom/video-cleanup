@@ -159,6 +159,24 @@ Lower is better and bigger; each step of about 6 roughly halves or doubles the f
 Without this option a whole H.264 video is encoded at 18 (near-lossless), a whole H.265
 video at 22 (which looks about the same), and the short stretches next to cuts at 14.
 .TP
+.B \-\-detect
+Don't cut anything.
+Look through each whole file for likely ad breaks and print them, with the matching
+.B \-\-cut
+options.
+The file is split at black, silent gaps, and stretches whose picture changes shot much faster
+than the rest of the file are taken as ads.
+It reads every frame, so a film takes several minutes, and the result is a guess to be checked
+(the window's Review ad breaks shows the frames at each edge) before cutting.
+.TP
+.BI \-\-cut " START\-END"
+Remove this stretch, with times in seconds or as h:mm:ss, such as
+.B \-\-cut 1010\-1146.5
+or
+.BR "\-\-cut 16:50\-19:06" .
+May be repeated.
+It replaces the file's own ad chapters, so it needs exactly one input file.
+.TP
 .B \-\-check\-marks
 Don't cut anything.
 For each file, look at the picture and sound within 30 seconds of each place where an ad

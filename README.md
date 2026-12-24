@@ -97,6 +97,32 @@ and the message says how far away and where. It takes a few seconds per file and
 
 This is a warning only. Nothing is changed or skipped because of it.
 
+### Finding ads in a file without marks
+
+`--detect` (and **Find ads** in a job's options window) looks through the whole file for
+likely ad breaks. It reads every frame once, so a film takes several minutes (about 3 minutes
+for a 90-minute 720p recording), and it is **never started unless you ask**: press the button,
+or tick **Look for ads in files without marks** under the list to do it for each file the mark
+check found no ad marks in.
+
+It works on what a broadcast recording leaves between a film and its ads: the picture goes black
+and the sound silent for a moment, and the ads cut from shot to shot every second or two while a
+film holds each shot for ten or so. The file is split at those black, silent gaps, the stretches
+that cut much faster than the rest of the file are taken as ads, and neighbouring ones are
+joined. Ads shorter than 15 s or longer than 7 minutes are dropped.
+
+This is a **guess**. On the recording it was developed on it found four of five breaks with the
+edges within a second (it missed a two-second tail), and it found none in four ad-free
+episodes of another show; that is a small test. It will miss ads that are joined to a film
+without a black, silent gap (common in streamed files), and may take a fast-cut stretch of the
+film for an ad. So it only proposes: the row says "3 breaks found: review", nothing is cut,
+and **Review ad breaks** opens with the found breaks so you can check the frames at each
+edge, move them, remove false ones and add missed ones. The command line prints the breaks
+as options for you to check and use: `--cut 1010-1146.5 --cut 2371-2477.6`.
+
+`--cut START-END` (times as seconds or `h:mm:ss`; repeat it) removes exactly those stretches
+from one file, instead of its ad chapters.
+
 ### Reviewing and editing the ad breaks
 
 In the window, click a waiting row and press **Review ad breaks…** to see and change where the
@@ -112,6 +138,8 @@ without any (to cut ads by hand):
   moved by 0.1 or 1 second. Under each edge are the frames 0.1 s **before** and **after** it,
   labelled *kept* or *removed*, so you can see that the film ends and the ad begins exactly there.
   **Snap to gap** moves the edge to the middle of the nearest black, silent gap within 30 s.
+- When breaks were found by **Find ads** the window opens with them; they are a guess, so
+  check the frames at each edge.
 - **Use these breaks** hands the list to the job. Overlapping breaks are joined. The file's own
   ad chapters are then **not used** for that job: a break you didn't list stays in, and an
   empty list removes nothing. Save the job's options to keep it; the choice is remembered with
@@ -150,6 +178,8 @@ skipped.
 |---|---|
 | `-o`, `--output-dir DIR` | Write results to `DIR` (created if needed). Default: beside each input. With `-r`, the subfolder layout is mirrored under `DIR`. |
 | `-r`, `--recursive` | Also process video files in subfolders of any folder given. |
+| `--detect` | Don't cut anything: look through each whole file for likely ad breaks and print them as `--cut` options (several minutes per film; see *Finding ads in a file without marks*). |
+| `--cut START-END` | Remove this stretch (seconds or `h:mm:ss`); repeat for more. Replaces the file's ad chapters, so use it for one file. |
 | `--check-marks` | Don't cut anything: report whether the picture and sound confirm each ad mark (see *Checking the marks*). |
 | `--format mp4\|mkv\|auto` | Output file type (default `mp4`). `mkv` keeps DVD and Blu-ray **picture subtitles** and copies DTS audio; `auto` gives an `.mkv` for an `.mkv` input and an `.mp4` for anything else. See *Output format* below. |
 | `--subtitles` | Carry subtitles into the output, re-timed to match the cuts (picture subtitles need `--format mkv`). Each track keeps its language, name and its default, forced and hearing-impaired flags. |
