@@ -177,6 +177,26 @@ or
 May be repeated.
 It replaces the file's own ad chapters, so it needs exactly one input file.
 .TP
+.B \-\-recognise
+Don't cut anything.
+List the stretches of each file whose sound is an ad remembered from an earlier file.
+Takes seconds per file.
+.TP
+.B \-\-remember\-ads
+After cutting a file, remember the sound of the ads that were cut, so they can be recognised in
+other files.
+Only certain ads are remembered: the spans given with
+.BR \-\-cut ,
+or the file's own ad marks when the picture confirms every one of them
+.RB ( \-\-check\-marks ).
+.TP
+.BI \-\-ads\-library " FILE"
+Where the remembered ads are kept.
+The default is
+.I .video_cleanup_ads.json
+in the home folder.
+It holds numbers derived from the sound, with no names or paths.
+.TP
 .B \-\-check\-marks
 Don't cut anything.
 For each file, look at the picture and sound within 30 seconds of each place where an ad

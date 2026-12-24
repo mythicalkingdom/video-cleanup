@@ -40,7 +40,7 @@ BATCH_FILE = (SETTINGS_FILE.with_name("batch.json") if sys.platform == "win32"
               else Path.home() / ".video_cleanup_batch.json")
 LEGACY_SETTINGS_FILE = Path.home() / ".strip_ads_gui.json"     # from before the rename
 SIDES = ("left", "right", "top", "bottom")
-DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720", "chime": False, "quit_after": False, "hardware": False, "detect_unmarked": False, "format": "mp4",
+DEFAULTS = {"input_dir": "", "output_dir": "", "skip_start": "5", "skip_end": "5", "quality": "18", "codec": "H.264", "preset": "default", "max_height": "720", "chime": False, "quit_after": False, "hardware": False, "detect_unmarked": False, "remember_ads": True, "format": "mp4",
             **{f"crop_{side}": "0" for side in SIDES}}
 FORMAT_LABELS = {"mp4": "MP4", "mkv": "MKV", "auto": "Same as source"}
 FILETYPES = [("Video files", "*.mp4 *.m4v *.mov *.mkv"), ("All files", "*.*")]
@@ -645,6 +645,13 @@ class JobDialog:
                 rx = re.compile(item["opts"].pattern, re.I)
                 chapters, _ = video_cleanup.get_chapters(item["src"])
                 start = video_cleanup.ad_spans(chapters, lambda t: bool(rx.search(t)))
+            if self.marks is None and item.get("known"):
+                combined = video_cleanup.combine_breaks(start, item["known"])
+                if combined != [list(map(float, b)) for b in start]:
+                    start = combined
+                    hint = (hint + " " if hint else "") + (
+                        "Includes ads remembered from other files (their edges are good to "
+                        "about a second).")
             ReviewDialog(self.app, item["src"], start, item["opts"].pattern,
                          self.set_marks, self.win, hint)
         except (video_cleanup.ProcessingError, re.error) as e:
@@ -738,6 +745,8 @@ class App:
 
         self.v_chime = tk.BooleanVar(value=bool(self.settings["chime"]))
         self.v_detect = tk.BooleanVar(value=bool(self.settings["detect_unmarked"]))
+        self.v_remember = tk.BooleanVar(value=bool(self.settings["remember_ads"]))
+        self.remember_now = False
         self.v_quit_after = tk.BooleanVar(value=bool(self.settings["quit_after"]))
         self.caps = {"exact": True, "hevc": True, "hardware": True}   # what this ffmpeg can do
         self.v_output = tk.StringVar(value=self.settings["output_dir"])
@@ -919,6 +928,8 @@ class App:
             side=tk.LEFT, padx=(0, 16))
         ttk.Checkbutton(after, text="Quit the program (only if nothing failed)",
                         variable=self.v_quit_after).pack(side=tk.LEFT)
+        ttk.Checkbutton(after, text="Remember the ads that were cut",
+                        variable=self.v_remember).pack(side=tk.RIGHT)
         self.progress = ttk.Progressbar(main, mode="determinate",
                                         style="Red.Horizontal.TProgressbar")
         self.progress.pack(fill=tk.X)
@@ -1003,6 +1014,30 @@ class App:
             except (video_cleanup.ProcessingError, re.error, OSError, ValueError, KeyError):
                 result = "error"
             self.marks_results.put((iid, key, result))
+            try:                                  # ads remembered from other files, if any
+                entries = video_cleanup.load_ads()
+                if entries and result not in (None, "error"):
+                    chapters, _ = video_cleanup.get_chapters(path)
+                    spans = video_cleanup.ad_spans(chapters, lambda t: bool(rx.search(t)))
+                    self.known_events.put((iid, key, video_cleanup.find_known(path, entries),
+                                           spans))
+            except (video_cleanup.Cancelled, video_cleanup.ProcessingError, OSError,
+                    ValueError, KeyError, re.error):
+                pass
+
+    def known_arrived(self, iid, key, known, spans):
+        item = self.items.get(iid)
+        if item is None or not self.tree.exists(iid) or item.get("marks_key") != key:
+            return
+        item["known"], item["ad_spans"] = known, spans
+        self.refresh_marks(iid)
+
+    def unmarked_known(self, item):
+        """The remembered ads in a file that its ad marks don't cover (all of them when it
+        has no marks)."""
+        spans = item.get("ad_spans") or []
+        return [k for k in item.get("known") or []
+                if not any(a - 3 <= k[1] and k[0] <= b + 3 for a, b in spans)]
 
     def poll_marks(self):
         try:
@@ -1013,6 +1048,11 @@ class App:
         try:
             while True:
                 self.detect_event(*self.detect_events.get_nowait())
+        except queue.Empty:
+            pass
+        try:
+            while True:
+                self.known_arrived(*self.known_events.get_nowait())
         except queue.Empty:
             pass
         self.root.after(300, self.poll_marks)
@@ -1058,6 +1098,12 @@ class App:
         if result == "error":
             return "can't check", False
         level, text = video_cleanup.marks_summary(result)
+        extra = [k for k in self.unmarked_known(item) if k[1] - k[0] >= video_cleanup.MIN_KNOWN]
+        if extra:
+            n = len(extra)
+            if level == "none":
+                return f"{n} known ad{'s' if n != 1 else ''}: review", True
+            return f"{text}; {n} known ad{'s' if n != 1 else ''} not marked", True
         return text, level == "check"
 
     def refresh_marks(self, iid):
@@ -1160,6 +1206,17 @@ class App:
             return ((f"{n} likely ad break{'s' if n != 1 else ''} found by looking through the "
                      "file. Press Review ad breaks to check each one before anything is cut.")
                     if n else "No likely ad breaks were found by looking through the file."), n > 0
+        extra = [k for k in self.unmarked_known(item) if k[1] - k[0] >= video_cleanup.MIN_KNOWN]
+        if result is not None and result != "error" and extra:
+            level, text = video_cleanup.marks_summary(result)
+            lines = [text[0].upper() + text[1:] + "." if level != "none" else
+                     "The file has no ad marks."]
+            lines.append("The sound of ads remembered from other files is here"
+                         + (", not covered by a mark" if level != "none" else "") + ":")
+            lines += [f"  {video_cleanup.format_time(a)} - {video_cleanup.format_time(b)}"
+                      for a, b in extra[:6]]
+            lines.append("Press Review ad breaks to see them.")
+            return "\n".join(lines), True
         if result is None:
             return ("Not checked." if not item["opts"].remove_ads else
                     "Still checking the marks against the picture and sound…"), False
@@ -1179,6 +1236,7 @@ class App:
         self.marks_cache = {}                  # (path, size, mtime, pattern) -> check result
         self.marks_jobs, self.marks_results = queue.Queue(), queue.Queue()
         threading.Thread(target=self.marks_worker, daemon=True).start()
+        self.known_events = queue.Queue()
         self.detect_jobs, self.detect_events = queue.Queue(), queue.Queue()
         threading.Thread(target=self.detect_worker, daemon=True).start()
         self.root.after(300, self.poll_marks)
@@ -1210,6 +1268,7 @@ class App:
         self.settings["quality"] = self.panel.v_quality.get().strip() or DEFAULTS["quality"]
         self.settings["chime"] = bool(self.v_chime.get())
         self.settings["detect_unmarked"] = bool(self.v_detect.get())
+        self.settings["remember_ads"] = bool(self.v_remember.get())
         self.settings["quit_after"] = bool(self.v_quit_after.get())
         self.settings["codec"] = self.panel.v_codec.get()
         self.settings["preset"] = self.panel.v_preset.get()
@@ -1682,6 +1741,7 @@ class App:
             self.tree.item(iid, tags=("warn",) if self.tree.set(iid, "marks").startswith("check")
                            else ())
             self.tree.set(iid, "status", "Queued")
+        self.remember_now = bool(self.v_remember.get())
         self.counts = {"done": 0, "skipped": 0, "failed": 0}
         self.batch_size = len(todo)
         self.progress.configure(maximum=len(todo), value=0)
@@ -1775,6 +1835,8 @@ class App:
                     self.q.put(("status", iid, "Skipped: dry run", "skipped"))
                 elif kind == "done":
                     self.q.put(("status", iid, f"Done → {detail.name}", "done"))
+                    if self.remember_now and not item.get("title"):
+                        self.remember_ads(item, log)
                 else:
                     self.q.put(("status", iid, f"Skipped: {detail}", "skipped"))
             except video_cleanup.Cancelled:
@@ -1785,6 +1847,19 @@ class App:
                 self.q.put(("status", iid, f"Failed: {str(e).splitlines()[0][:120]}", "failed"))
         video_cleanup.set_cancel(None)
         self.q.put(("finished",))
+
+    @staticmethod
+    def remember_ads(item, log):
+        """After a file was cut: keep the sound of the ads that are certain (the person's own
+        breaks, or marks the picture confirmed) so they can be recognised in other files."""
+        try:
+            spans = video_cleanup.trusted_ads(item["src"], item["opts"])
+            if spans:
+                added, again = video_cleanup.learn_ads(item["src"], spans)
+                log(f"{item['src'].name}: remembered {added} new ad stretch"
+                    f"{'es' if added != 1 else ''}" + (f", {again} seen before" if again else ""))
+        except (video_cleanup.Cancelled, video_cleanup.ProcessingError, OSError, ValueError):
+            pass                                     # remembering is a bonus, never an error
 
     def poll(self):
         try:

@@ -123,6 +123,31 @@ as options for you to check and use: `--cut 1010-1146.5 --cut 2371-2477.6`.
 `--cut START-END` (times as seconds or `h:mm:ss`; repeat it) removes exactly those stretches
 from one file, instead of its ad chapters.
 
+### Ads seen before
+
+The same ad plays again and again, in other recordings too. Video Cleanup can remember the
+*sound* of the ads it cuts, and recognise them in other files in a few seconds (it reads only
+the sound):
+
+- **Remembering.** After a file is cut, the ads that were cut are remembered if they are
+  certain: the breaks you chose in **Review ad breaks** or gave with `--cut`, or the file's own
+  ad marks when the picture confirms every one of them (see *Checking the marks*). Marks that
+  look wrong are never remembered, because a wrong mark would teach the library to recognise
+  the film itself as an ad. In the window this is the checkbox **Remember the ads that were cut**
+  (on by default); on the command line it is `--remember-ads`.
+- **Recognising.** When a file is added, the window listens for remembered ads in it. The Ad marks
+  column then says "2 known ads: review" for a file without marks, or "...; 1 known ad not
+  marked" for a file whose marks miss one, and **Review ad breaks** opens with those stretches
+  included. `--recognise` prints them. `--detect` includes them too. The edges of a recognised
+  stretch are good to about a second (the review window shows the frames).
+- **What is stored.** A list of numbers derived from the sound (one per eighth of a second), the
+  length, a date and a count, in `.video_cleanup_ads.json` in your home folder (or the file given
+  with `--ads-library`). No picture, name or path is kept. Delete the file to forget everything.
+
+In a test, two captures of one film from different sources (different resolution, bitrate and
+ads) shared several ads: the ads cut from one were found inside the other's ad breaks, and nowhere
+in its ninety minutes of film.
+
 ### Reviewing and editing the ad breaks
 
 In the window, click a waiting row and press **Review ad breaks…** to see and change where the
@@ -180,6 +205,9 @@ skipped.
 | `-r`, `--recursive` | Also process video files in subfolders of any folder given. |
 | `--detect` | Don't cut anything: look through each whole file for likely ad breaks and print them as `--cut` options (several minutes per film; see *Finding ads in a file without marks*). |
 | `--cut START-END` | Remove this stretch (seconds or `h:mm:ss`); repeat for more. Replaces the file's ad chapters, so use it for one file. |
+| `--recognise` | Don't cut anything: list the stretches of each file that are ads remembered from earlier files (seconds per file; see *Ads seen before*). |
+| `--remember-ads` | After cutting a file, remember the sound of the ads that were cut so they can be recognised in other files (only certain ones: your `--cut` spans, or marks the picture confirms). |
+| `--ads-library FILE` | Where the remembered ads are kept (default `.video_cleanup_ads.json` in the home folder). |
 | `--check-marks` | Don't cut anything: report whether the picture and sound confirm each ad mark (see *Checking the marks*). |
 | `--format mp4\|mkv\|auto` | Output file type (default `mp4`). `mkv` keeps DVD and Blu-ray **picture subtitles** and copies DTS audio; `auto` gives an `.mkv` for an `.mkv` input and an `.mp4` for anything else. See *Output format* below. |
 | `--subtitles` | Carry subtitles into the output, re-timed to match the cuts (picture subtitles need `--format mkv`). Each track keeps its language, name and its default, forced and hearing-impaired flags. |

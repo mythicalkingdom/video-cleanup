@@ -845,6 +845,123 @@ class FindingBreaks(unittest.TestCase):
                 vc.parse_time(bad)
 
 
+def melody(seed, seconds):
+    """An ffmpeg audio source: a note of a pitch picked by the seed every third of a second.
+    The same seed gives the same sound, a different seed a different one."""
+    n = "floor(t*3)"
+    semi = f"mod({n}*{n}*{3 + seed}+{n}*{7 + 2 * seed}+{seed},23)"
+    return f"aevalsrc=exprs='0.3*sin(2*PI*t*(196*pow(2,({semi})/12)))':s=44100:d={seconds}"
+
+
+def melody_file(path, parts, *encode):
+    """A file with the sounds of (seed, seconds) parts one after the other."""
+    ins = []
+    for seed, seconds in parts:
+        ins += ["-f", "lavfi", "-i", melody(seed, seconds)]
+    n = len(parts)
+    ff(*ins, "-f", "lavfi", "-i", f"color=c=black:s=64x64:r=5:d={sum(s for _, s in parts)}",
+       "-filter_complex", "".join(f"[{i}:a]" for i in range(n)) + f"concat=n={n}:v=0:a=1[a]",
+       "-map", "[a]", "-map", f"{n}:v", "-c:v", "libx264", "-preset", "ultrafast", *encode,
+       str(path))
+
+
+def ensure_melodies():
+    """Files for the tests of remembered ads (made once). Ads 2 and 3 are in ads1 and ads2
+    (ads2 is re-encoded smaller); the films (seeds 10 and up) never repeat. ads2_marked has
+    chapters marking only its first ad."""
+    if (WORK / "ads2_marked.mp4").exists():
+        return
+    melody_file(WORK / "ads1.mp4", [(10, 60), (2, 20), (11, 60), (3, 20), (12, 40)],
+                "-c:a", "aac", "-b:a", "128k")
+    melody_file(WORK / "ads2.mp4", [(20, 50), (3, 20), (21, 50), (2, 20), (22, 30)],
+                "-c:a", "aac", "-b:a", "48k", "-ar", "22050", "-ac", "1")
+    melody_file(WORK / "ads3.mp4", [(30, 60), (31, 20), (32, 60)], "-c:a", "aac")
+    meta = WORK / "meta_ads2.txt"
+    meta.write_text(";FFMETADATA1\n"
+                    "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=50000\ntitle=Show\n"
+                    "[CHAPTER]\nTIMEBASE=1/1000\nSTART=50000\nEND=70000\ntitle=Advertisement\n"
+                    "[CHAPTER]\nTIMEBASE=1/1000\nSTART=70000\nEND=170000\ntitle=Show\n")
+    ff("-i", str(WORK / "ads2.mp4"), "-i", str(meta), "-map", "0", "-map_metadata", "1",
+       "-map_chapters", "1", "-c", "copy", str(WORK / "ads2_marked.mp4"))
+
+
+class KnownAds(unittest.TestCase):
+    """Ads remembered from one file are recognised in another, even re-encoded."""
+
+    @classmethod
+    def setUpClass(cls):
+        ensure_melodies()
+
+    def setUp(self):
+        self.lib = WORK / f"ads-{self._testMethodName}.json"
+
+    def test_a_remembered_ad_is_found_in_a_re_encoded_file_and_the_film_is_not(self):
+        self.assertEqual(vc.learn_ads(WORK / "ads1.mp4", [[60, 80], [140, 160]], self.lib), (2, 0))
+        known = vc.find_known(WORK / "ads2.mp4", vc.load_ads(self.lib))
+        self.assertEqual(len(known), 2, known)
+        for (a, b), (ta, tb) in zip(known, [(50, 70), (120, 140)]):
+            self.assertGreaterEqual(a, ta - 0.3, "never starts inside the film")
+            self.assertLessEqual(b, tb + 0.3, "never ends inside the film")
+            self.assertGreater(b - a, 16, "most of the ad is found")
+
+    def test_an_unrelated_file_has_no_known_ads(self):
+        vc.learn_ads(WORK / "ads1.mp4", [[60, 80], [140, 160]], self.lib)
+        self.assertEqual(vc.find_known(WORK / "ads3.mp4", vc.load_ads(self.lib)), [])
+
+    def test_an_ad_already_known_is_counted_not_stored_again(self):
+        vc.learn_ads(WORK / "ads1.mp4", [[60, 80]], self.lib)
+        self.assertEqual(vc.learn_ads(WORK / "ads2.mp4", [[120, 140]], self.lib), (0, 1))
+        entries = vc.load_ads(self.lib)
+        self.assertEqual((len(entries), entries[0]["seen"]), (1, 2))
+
+    def test_an_empty_library_means_the_file_is_not_even_read(self):
+        self.assertEqual(vc.find_known(WORK / "does-not-exist.mp4", []), [])
+        self.assertEqual(vc.load_ads(WORK / "no-such-library.json"), [])
+
+    def test_a_damaged_library_is_an_empty_one(self):
+        self.lib.write_text("{not json")
+        self.assertEqual(vc.load_ads(self.lib), [])
+        self.lib.write_text('{"ads": [{"fp": "@@@", "seconds": 1}]}')
+        self.assertEqual(vc.load_ads(self.lib), [])
+
+    def test_the_library_round_trips(self):
+        entries = [{"fp": [1, 2, 4294967295], "seconds": 0.4, "added": "2026-01-02", "seen": 3}]
+        vc.save_ads(entries, self.lib)
+        self.assertEqual(vc.load_ads(self.lib), entries)
+        self.assertFalse(self.lib.with_name(self.lib.name + ".tmp").exists())
+
+    def test_breaks_grow_to_cover_known_ads_and_new_ones_are_added(self):
+        self.assertEqual(vc.combine_breaks([[100, 150]], [[140, 170], [300, 320], [500, 503]]),
+                         [[100.0, 170.0], [300.0, 320.0]])
+        self.assertEqual(vc.combine_breaks([], []), [])
+        self.assertEqual(vc.combine_breaks([[10, 20]], []), [[10.0, 20.0]])
+
+    def test_the_command_line_remembers_and_recognises(self):
+        def cli(*args):
+            return subprocess.run([sys.executable, "-I", str(ROOT / "video_cleanup.py"),
+                                   "--ads-library", str(self.lib), *args],
+                                  capture_output=True, text=True, cwd=WORK)
+        r = cli("--recognise", "ads2.mp4")
+        self.assertIn("no ads are remembered yet", r.stdout)
+        r = cli("--cut", "60-80", "--cut", "140-160", "--remember-ads", "-o", "cli-ads",
+                "--preset", "ultrafast", "ads1.mp4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("remembered 2 new ad stretches", r.stdout)
+        r = cli("--recognise", "ads2.mp4", "ads3.mp4")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ads2.mp4: 2 stretches of ads seen before", r.stdout)
+        self.assertIn("ads3.mp4: no ads seen before", r.stdout)
+
+    def test_marks_the_picture_does_not_confirm_are_not_remembered(self):
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "video_cleanup.py"),
+                            "--ads-library", str(self.lib), "--remember-ads", "-o", "cli-ads2",
+                            "--preset", "ultrafast", "base.mp4"],
+                           capture_output=True, text=True, cwd=WORK)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ads not remembered", r.stdout)
+        self.assertFalse(self.lib.exists())
+
+
 class MarkCheck(unittest.TestCase):
     """Comparing the ad marks with the picture and sound around them."""
 
@@ -1283,6 +1400,8 @@ class JobDialogs(unittest.TestCase):
         for name in ("SETTINGS_FILE", "BATCH_FILE"):    # keep the real settings untouched
             self.addCleanup(setattr, g, name, getattr(g, name))
         g.SETTINGS_FILE, g.BATCH_FILE = folder / "settings.json", folder / "batch.json"
+        self.addCleanup(setattr, vc, "ADS_LIBRARY", vc.ADS_LIBRARY)    # not the real library
+        vc.ADS_LIBRARY = self.library = folder / "ads.json"
         self.errors, self.infos = [], []
         for name, sink in (("showerror", self.errors), ("showinfo", self.infos)):
             self.addCleanup(setattr, messagebox, name, getattr(messagebox, name))
@@ -1421,6 +1540,50 @@ class JobDialogs(unittest.TestCase):
         self.assertEqual(saved, [[20.0, 26.0]])
         self.assertEqual(dataclasses.asdict(self.app.items[self.a]["opts"])["marks"],
                          [[20.0, 26.0]])
+
+    # -- ads remembered from other files
+    def test_known_ads_show_in_an_unmarked_row_and_start_the_review(self):
+        ensure_melodies()
+        vc.learn_ads(WORK / "ads1.mp4", [[60, 80], [140, 160]], self.library)
+        self.app.add_paths([WORK / "ads2.mp4"])
+        iid = list(self.app.items)[-1]
+        self.assertEqual(self.wait_for(iid, lambda t: "known" in t), "2 known ads: review")
+        self.assertIn("warn", self.app.tree.item(iid, "tags"))
+        self.assertIn("remembered from other files", self.app.marks_report(iid)[0])
+        dlg = self.click(iid)
+        dlg.review()
+        rv = [w for w in self.root.winfo_children()
+              if isinstance(w, self.tk.Toplevel) and w.title() == "Review ad breaks"][0]
+        rv.destroy()
+        combined = vc.combine_breaks([], self.app.items[iid]["known"])
+        self.assertEqual(len(combined), 2)
+
+    def test_a_known_ad_outside_the_marks_is_pointed_out(self):
+        ensure_melodies()
+        vc.learn_ads(WORK / "ads1.mp4", [[60, 80], [140, 160]], self.library)
+        self.app.add_paths([WORK / "ads2_marked.mp4"])
+        iid = list(self.app.items)[-1]
+        self.assertEqual(self.wait_for(iid, lambda t: "known" in t),
+                         "can't verify the marks; 1 known ad not marked")
+
+    def test_with_nothing_remembered_the_row_is_as_before(self):
+        ensure_melodies()
+        self.app.add_paths([WORK / "ads2.mp4"])
+        iid = list(self.app.items)[-1]
+        self.assertEqual(self.wait_for(iid, lambda t: t == "no ad marks"), "no ad marks")
+
+    def test_ads_are_remembered_only_when_the_marks_are_confirmed(self):
+        log = []
+        opts = vc.Options()
+        self.g.App.remember_ads({"src": WORK / "seams_early.mp4", "opts": opts}, log.append)
+        self.assertEqual(vc.load_ads(self.library), [], "a mark the picture doubts teaches nothing")
+        self.g.App.remember_ads({"src": WORK / "seams.mp4", "opts": opts}, log.append)
+        self.assertEqual(len(vc.load_ads(self.library)), 1)
+        self.assertIn("remembered 1 new ad stretch", log[-1])
+        ensure_melodies()
+        self.g.App.remember_ads({"src": WORK / "ads1.mp4", "opts": vc.Options(marks=[[60, 80]])},
+                                log.append)
+        self.assertEqual(len(vc.load_ads(self.library)), 2, "the person's own breaks are trusted")
 
     # -- looking through a whole file for ads
     def wait_for(self, iid, wanted, tries=300):

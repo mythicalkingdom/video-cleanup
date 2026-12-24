@@ -64,6 +64,16 @@ Each added file's ad marks are checked against the picture and sound in the back
 "can't verify the marks" when there is nothing to judge by.
 It is only a warning.
 .TP
+.B Remember the ads that were cut
+(checkbox, on by default)
+After a file is cut, remember the sound of the ads that are certain (breaks chosen in Review ad
+breaks, or marks the picture confirmed), so they can be recognised in other files.
+Recognised ads show in the Ad marks column ("2 known ads: review", or "1 known ad not marked") and
+are included when Review ad breaks opens.
+They are kept as numbers derived from the sound in
+.I .video_cleanup_ads.json
+in the home folder.
+.TP
 .B Find ads
 (button in a job's options window; also the checkbox "Look for ads in files without marks" under the list)
 Looks through the whole file for likely ad breaks.

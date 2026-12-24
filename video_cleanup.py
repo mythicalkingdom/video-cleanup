@@ -16,6 +16,7 @@ Usage:
                  [--deinterlace auto|off|always]
                  [--reencode] [--quality CRF] [-p PATTERN] [--dry-run] [--check-marks]
                  [--detect] [--cut START-END]
+                 [--recognise] [--remember-ads] [--ads-library FILE]
 
 INPUT is a video file, or a folder (video files directly inside it; with -r also all
 subfolders). Output is written as "<name> (no ads).mp4" (or "<name> (trimmed).mp4"
@@ -38,16 +39,20 @@ need libdvdcss.
 The functions here are also used by video_cleanup_gui.py.
 """
 import argparse
+import base64
+import binascii
 import functools
 import json
 import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -762,6 +767,167 @@ def apply_marks(chapters, marks, duration):
             out.append((s, e, title))
     out += [(a, b, MARKED_AD) for a, b in spans]
     return sorted(out, key=lambda c: (c[0], c[1]))
+
+
+# ---------------------------------------------------------------- ads seen before
+
+FP_HOP = 0.1238            # seconds between audio fingerprint items
+ADS_LIBRARY = Path.home() / ".video_cleanup_ads.json"
+MIN_MATCH = 40             # items (about 5 s) that must agree to call something a repeat
+MIN_KNOWN = 8.0            # seconds: a repeat on its own shorter than this is not proposed
+
+
+def audio_fingerprint(path, stop=None):
+    """The Chromaprint fingerprint of a file's sound: one 32-bit number about every
+    0.12 s, the same for the same sound even when it has been re-encoded or is quieter.
+    Takes a few seconds for a film (the sound only is read)."""
+    cmd = [find_tool("ffmpeg") or "ffmpeg", "-hide_banner", "-v", "error", "-nostdin",
+           "-i", str(path), "-vn", "-ac", "1", "-f", "chromaprint", "-fp_format", "raw", "-"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          stdin=subprocess.DEVNULL, **_NO_WINDOW) as p:
+        _watch(p)
+        out, err = p.communicate()
+    _check_cancel()
+    if stop is not None and stop.is_set():
+        raise Cancelled()
+    if p.returncode:
+        raise ProcessingError("ffmpeg failed: " + err.decode("utf-8", "replace").strip()[-600:])
+    return list(struct.unpack(f"<{len(out) // 4}I", out[:len(out) // 4 * 4]))
+
+
+def load_ads(path=None):
+    """The ads remembered so far: a list of {"fp": [ints], "seconds", "added", "seen"}.
+    A missing or damaged file is an empty library."""
+    try:
+        data = json.loads(Path(path or ADS_LIBRARY).read_text(encoding="utf-8"))
+        out = []
+        for e in data["ads"]:
+            raw = base64.b64decode(e["fp"], validate=True)
+            if len(raw) < 4 or float(e["seconds"]) <= 0:
+                continue
+            out.append({"fp": list(struct.unpack(f"<{len(raw) // 4}I", raw[:len(raw) // 4 * 4])),
+                        "seconds": float(e["seconds"]), "added": str(e.get("added", "")),
+                        "seen": int(e.get("seen", 1))})
+        return out
+    except (OSError, ValueError, KeyError, TypeError, binascii.Error, struct.error):
+        return []
+
+
+def save_ads(entries, path=None):
+    path = Path(path or ADS_LIBRARY)
+    data = {"version": 1, "ads": [
+        {"fp": base64.b64encode(struct.pack(f"<{len(e['fp'])}I", *e["fp"])).decode("ascii"),
+         "seconds": round(e["seconds"], 1), "added": e["added"], "seen": e["seen"]}
+        for e in entries]}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)                  # never leave a half-written library
+
+
+def match_ads(entries, query, min_run=MIN_MATCH, limit=50):
+    """Where the fingerprint `query` contains sound that one of the remembered ads has.
+    Returns [(start item, end item, entry index)] (item numbers in the query). The sound
+    must agree for min_run items in a row (a few mismatches are forgiven)."""
+    index = {}
+    for k, e in enumerate(entries):
+        for j, value in enumerate(e["fp"]):
+            index.setdefault(value, []).append((k, j))
+    votes = {}
+    for i, value in enumerate(query):
+        hits = index.get(value, ())
+        if len(hits) > limit:              # silence and other values everything has
+            continue
+        for k, j in hits:
+            votes[(k, i - j)] = votes.get((k, i - j), 0) + 1
+    found = []
+    for (k, off), count in sorted(votes.items(), key=lambda kv: -kv[1]):
+        if count < 6:
+            break
+        lib = entries[k]["fp"]
+        start = last = None
+        miss = 0
+        for i in range(max(0, off), min(len(query), len(lib) + off)):
+            if (query[i] ^ lib[i - off]).bit_count() <= 10:
+                if start is None:
+                    start = i
+                last, miss = i, 0
+            elif start is not None:
+                miss += 1
+                if miss > 3:
+                    if last - start + 1 >= min_run:
+                        found.append((start, last + 1, k))
+                    start = None
+        if start is not None and last - start + 1 >= min_run:
+            found.append((start, last + 1, k))
+    return sorted(found)
+
+
+def merge_spans(spans, gap=2.0):
+    """[start, end] pairs sorted, with the ones that overlap or lie within gap seconds joined."""
+    out = []
+    for a, b in sorted([float(x), float(y)] for x, y in spans):
+        if out and a <= out[-1][1] + gap:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def find_known(path, entries=None, stop=None):
+    """The stretches of the file whose sound is an ad remembered before, as [start, end]
+    seconds. [] when nothing is remembered (and then the file is not even read)."""
+    entries = load_ads() if entries is None else entries
+    if not entries:
+        return []
+    fp = audio_fingerprint(path, stop)
+    # an item is a match when its window overlaps the ad, so a matched stretch starts up to
+    # two seconds early: trim it so that it never reaches into the film
+    spans = [[a * FP_HOP + 2.0, b * FP_HOP - 0.5] for a, b, _k in match_ads(entries, fp)]
+    return [[round(a, 2), round(b, 2)] for a, b in merge_spans(spans) if b - a >= 3]
+
+
+def learn_ads(path, spans, library=None, stop=None):
+    """Remember the sound of these stretches of the file (the ads that were cut) so they
+    can be recognised in other files. A stretch that is mostly in the library already only
+    counts as seen again. Returns (added, seen again)."""
+    path_lib = library or ADS_LIBRARY
+    entries = load_ads(path_lib)
+    fp = audio_fingerprint(path, stop)
+    added = again = 0
+    for a, b in merge_spans(spans, gap=0.5):
+        chunk = fp[int(a / FP_HOP):int(b / FP_HOP)]
+        if len(chunk) < MIN_MATCH:
+            continue
+        covered = set()
+        hit = set()
+        for s, e, k in match_ads(entries, chunk):
+            covered.update(range(s, e))
+            hit.add(k)
+        if len(covered) >= 0.7 * len(chunk):
+            for k in hit:
+                entries[k]["seen"] += 1
+            again += 1
+        else:
+            entries.append({"fp": chunk, "seconds": len(chunk) * FP_HOP,
+                            "added": time.strftime("%Y-%m-%d"), "seen": 1})
+            added += 1
+    if added or again:
+        save_ads(entries, path_lib)
+    return added, again
+
+
+def combine_breaks(found, known):
+    """The breaks plus the stretches known to be ads: a break that a known ad overlaps
+    grows to cover it; a known ad outside every break (at least MIN_KNOWN long) becomes one."""
+    out = [list(map(float, b)) for b in found]
+    for ka, kb in merge_spans(known):
+        hit = [b for b in out if b[0] < kb and ka < b[1]]
+        if hit:
+            hit[0][0], hit[0][1] = min(hit[0][0], ka), max(hit[0][1], kb)
+        elif kb - ka >= MIN_KNOWN:
+            out.append([ka, kb])
+    return [[round(a, 2), round(b, 2)] for a, b in merge_spans(out, gap=0.0)]
 
 
 # ---------------------------------------------------------------- finding ad breaks
@@ -1886,6 +2052,20 @@ def gather_inputs(paths, recursive=False):
     return items
 
 
+def trusted_ads(src, opts):
+    """The ad stretches of a file that are safe to remember: those the person gave with
+    --cut, or the file's own ad chapters when the picture confirms every mark. Else []."""
+    if opts.marks is not None:
+        return clean_marks(opts.marks, get_chapters(src)[1])
+    rx = re.compile(opts.pattern, re.I)
+    chapters, duration = get_chapters(src)
+    is_ad = lambda t: bool(rx.search(t))                       # noqa: E731
+    result = check_marks(src, chapters, is_ad, duration)
+    if marks_summary(result)[0] != "ok" or any(m["state"] != "ok" for m in result):
+        return []
+    return ad_spans(chapters, is_ad)
+
+
 def cut_span(text):
     """argparse type for --cut: "START-END" in seconds or h:mm:ss."""
     start, dash, end = text.partition("-")
@@ -1928,6 +2108,7 @@ def print_titles(disc, titles):
 
 
 def main():
+    global ADS_LIBRARY
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version=f"video-cleanup {__version__}")
@@ -1987,6 +2168,15 @@ def main():
                     help="remove this stretch (times as seconds or h:mm:ss, such as "
                          "--cut 1010-1146.5 or --cut 16:50-19:06); repeat for more. Replaces "
                          "the file's own ad chapters, so use it for one file")
+    ap.add_argument("--recognise", "--recognize", dest="recognise", action="store_true",
+                    help="don't cut anything: list the stretches of each file that are ads "
+                         "remembered from earlier files (--remember-ads). Takes seconds")
+    ap.add_argument("--remember-ads", action="store_true",
+                    help="after cutting a file, remember the sound of the ads that were cut so "
+                         "they can be recognised in other files. Done only when the picture "
+                         "confirms the marks (see --check-marks) or the cuts came from --cut")
+    ap.add_argument("--ads-library", type=Path, metavar="FILE",
+                    help=f"where the remembered ads are kept (default: {ADS_LIBRARY})")
     ap.add_argument("--check-marks", action="store_true",
                     help="don't cut anything: look at the picture and sound around each ad "
                          "mark and say whether a black, silent seam is there (a mark that "
@@ -2035,6 +2225,8 @@ def main():
         clean_output_name(args.output_name)
     except ValueError as e:
         sys.exit(f"error: bad --output-name: {e}")
+    if args.ads_library:
+        ADS_LIBRARY = args.ads_library
     discs = [p for p in args.inputs if is_dvd_source(p)]
     files = [p for p in args.inputs if p not in discs]
     try:
@@ -2072,6 +2264,8 @@ def main():
                         print(f"\r{name}: looking for ads... {last[0]}%", end="",
                               file=sys.stderr, flush=True)
                 breaks = detect_breaks(src, duration, show)
+                known = find_known(src)
+                breaks = combine_breaks(breaks, known)
                 if sys.stderr.isatty():
                     print("\r" + " " * 70 + "\r", end="", file=sys.stderr)
             except ProcessingError as e:
@@ -2083,10 +2277,26 @@ def main():
                 continue
             total = sum(b - a for a, b in breaks)
             print(f"{src.name}: {len(breaks)} likely ad break{'s' if len(breaks) != 1 else ''} "
-                  f"({total:.0f} s):")
+                  f"({total:.0f} s){', including ads seen before' if known else ''}:")
             for a, b in breaks:
                 print(f"  {format_time(a)} - {format_time(b)}  ({b - a:.0f} s)")
             print("  to cut them: " + " ".join(f"--cut {a:.1f}-{b:.1f}" for a, b in breaks))
+        sys.exit(0 if ok else 1)
+    if args.recognise:
+        entries = load_ads()
+        if not entries:
+            print("no ads are remembered yet (cut files with --remember-ads, or use the window)")
+        for src, _rel in items:
+            try:
+                known = find_known(src, entries) if entries else []
+            except ProcessingError as e:
+                print(f"{src.name}: failed: {e}", file=sys.stderr)
+                ok = False
+                continue
+            print(f"{src.name}: " + (f"{len(known)} stretch{'es' if len(known) != 1 else ''} "
+                                     "of ads seen before:" if known else "no ads seen before"))
+            for a, b in known:
+                print(f"  {format_time(a)} - {format_time(b)}  ({b - a:.0f} s)")
         sys.exit(0 if ok else 1)
     if args.check_marks:
         for disc in discs:
@@ -2137,7 +2347,16 @@ def main():
     for src, rel in items:
         outdir = args.outdir / rel if args.outdir else src.parent
         try:
-            process(src, outdir, opts)
+            spans = trusted_ads(src, opts) if args.remember_ads else None
+            status, _detail = process(src, outdir, opts)
+            if status == "done" and args.remember_ads:
+                if spans:
+                    added, again = learn_ads(src, spans)
+                    print(f"{src.name}: remembered {added} new ad stretch"
+                          f"{'es' if added != 1 else ''}"
+                          + (f", {again} seen before" if again else ""))
+                else:
+                    print(f"{src.name}: ads not remembered (the picture doesn't confirm the marks)")
         except ProcessingError as e:
             print(f"{src.name}: failed: {e}", file=sys.stderr)
             ok = False
