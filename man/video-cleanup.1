@@ -57,6 +57,13 @@ the nearest keyframe.
 Carry subtitles over, re-timed.
 Picture subtitles (DVD, Blu-ray) need the MKV output format.
 .TP
+.B Ad marks
+(a column in the list)
+Each added file's ad marks are checked against the picture and sound in the background:
+"marks confirmed", "check N of M marks" (shown in amber; click the row for details) or
+"can't verify the marks" when there is nothing to judge by.
+It is only a warning.
+.TP
 .B Output format
 MP4 (the default), MKV, or Same as source (an MKV for an .mkv file, an MP4 for other files).
 An MKV keeps DVD and Blu-ray picture subtitles and DTS audio, which an MP4 can't hold.

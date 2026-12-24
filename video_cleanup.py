@@ -14,7 +14,7 @@ Usage:
                  [--auto-crop] [--max-height PX] [--codec h264|h265] [--preset NAME]
                  [--list-titles] [--title N|N,N|all] [--audio-track N]
                  [--deinterlace auto|off|always]
-                 [--reencode] [--quality CRF] [-p PATTERN] [--dry-run]
+                 [--reencode] [--quality CRF] [-p PATTERN] [--dry-run] [--check-marks]
 
 INPUT is a video file, or a folder (video files directly inside it; with -r also all
 subfolders). Output is written as "<name> (no ads).mp4" (or "<name> (trimmed).mp4"
@@ -645,6 +645,113 @@ def keep_ranges(chapters, is_ad, duration):
 def clip_ranges(ranges, lo, hi):
     out = [(max(s, lo), min(e, hi)) for s, e in ranges]
     return [(s, e) for s, e in out if e - s > 0.05]
+
+
+# ---------------------------------------------------------------- checking the marks
+
+SEAM_WINDOW = 30.0        # seconds looked at on each side of a mark
+SEAM_TOLERANCE = 2.0      # a mark this close to a black, silent stretch is confirmed
+
+
+def find_seams(path, t0, t1):
+    """Stretches between t0 and t1 where the picture is black and the sound is silent at the
+    same time, as (start, end) times in the file. Broadcast recordings have one at each
+    seam between a film and its ads. (A file with no sound is judged by black frames alone.)"""
+    t0 = max(t0, 0.0)
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-v", "info", "-ss", f"{t0:.3f}",
+           "-t", f"{t1 - t0:.3f}", "-i", str(path),
+           "-vf", "scale=320:180,blackdetect=d=0.04:pix_th=0.12"]
+    has_audio = bool(audio_streams(path))
+    if has_audio:
+        cmd += ["-af", "silencedetect=n=-45dB:d=0.12"]
+    log = _run(cmd + ["-f", "null", "-"], want_stderr=True).replace("\r", "\n")
+    black = [(float(a) + t0, float(b) + t0) for a, b in
+             re.findall(r"black_start:([\d.]+) black_end:([\d.]+)", log)]
+    if not has_audio:
+        return black
+    silent, start = [], None
+    for line in log.splitlines():
+        m = re.search(r"silence_start: (-?[\d.]+)", line)
+        if m:
+            start = max(float(m.group(1)), 0.0)
+        m = re.search(r"silence_end: ([\d.]+)", line)
+        if m and start is not None:
+            silent.append((start + t0, float(m.group(1)) + t0))
+            start = None
+    seams = []
+    for bs, be in black:
+        for ss, se in silent:
+            if ss <= be + 1 and se >= bs - 1:
+                seams.append((min(bs, ss), max(be, se)))
+                break
+    return seams
+
+
+def check_marks(path, chapters, is_ad, duration, window=SEAM_WINDOW, tolerance=SEAM_TOLERANCE):
+    """Look at the picture and sound around each place where an ad starts or ends and say
+    whether a seam is there. One dict per mark: time, kind ("start" or "end" of the ad),
+    state ("ok": a seam within tolerance seconds; "off": a seam in the window but not
+    that close; "none": no seam to judge by) and seam ((start, end) of the nearest one)."""
+    spans = []
+    for s, e, title in sorted(chapters):
+        if is_ad(title):
+            if spans and s - spans[-1][1] < 0.05:
+                spans[-1] = (spans[-1][0], max(e, spans[-1][1]))
+            else:
+                spans.append((s, e))
+    marks = [(s, "start") for s, _ in spans if s > 0.5] + \
+            [(e, "end") for _, e in spans if e < duration - 0.5]
+    marks.sort()
+    windows = []
+    for t, _ in marks:
+        lo, hi = max(t - window, 0.0), min(t + window, duration)
+        if windows and lo <= windows[-1][1]:
+            windows[-1][1] = hi
+        else:
+            windows.append([lo, hi])
+    seams = []
+    for lo, hi in windows:
+        seams += find_seams(path, lo, hi)
+    out = []
+    for t, kind in marks:
+        near = [x for x in seams if x[0] - window <= t <= x[1] + window]
+        best = min(near, key=lambda x: 0 if x[0] <= t <= x[1] else min(abs(x[0] - t), abs(x[1] - t)),
+                   default=None)
+        gap = 0.0 if best is None else (0.0 if best[0] <= t <= best[1]
+                                        else min(abs(best[0] - t), abs(best[1] - t)))
+        state = "none" if best is None else "ok" if gap <= tolerance else "off"
+        out.append({"time": t, "kind": kind, "state": state, "seam": best})
+    return out
+
+
+def marks_summary(result):
+    """(level, short text) for a check_marks result. Levels: "none" (no ad marks),
+    "ok", "check" (a mark has a seam elsewhere: it may cut film or leave ad) and
+    "unverified" (no seam anywhere near the marks, so the picture says nothing; common in
+    streaming files, where ads are joined without a black, silent gap)."""
+    if not result:
+        return "none", "no ad marks"
+    off = sum(1 for m in result if m["state"] == "off")
+    ok = sum(1 for m in result if m["state"] == "ok")
+    if off:
+        return "check", f"check {off} of {len(result)} mark{'s' if len(result) != 1 else ''}"
+    if ok:
+        return "ok", "marks confirmed" if ok == len(result) else \
+            f"{ok} of {len(result)} marks confirmed"
+    return "unverified", "can't verify the marks"
+
+
+def describe_mark(m):
+    """One line about a mark, for the report and the job window."""
+    what = "ad starts" if m["kind"] == "start" else "ad ends"
+    at = f"{format_duration(m['time'])} ({m['time']:.1f} s)"
+    if m["state"] == "ok":
+        return f"{at}  {what}: confirmed (black, silent seam here)"
+    if m["state"] == "none":
+        return f"{at}  {what}: no black, silent seam nearby to check against"
+    mid = (m["seam"][0] + m["seam"][1]) / 2
+    return (f"{at}  {what}: the seam is {mid - m['time']:+.1f} s from this mark, "
+            f"at {mid:.1f} s; the cut may remove film or leave some ad")
 
 
 def clean_output_name(text):
@@ -1665,6 +1772,10 @@ def main():
     ap.add_argument("--format", choices=FORMATS, default="mp4", metavar="FORMAT",
                     help="output file type: mp4 (default), mkv (keeps DVD/Blu-ray picture "
                          "subtitles and DTS audio) or auto (mkv for an .mkv input, else mp4)")
+    ap.add_argument("--check-marks", action="store_true",
+                    help="don't cut anything: look at the picture and sound around each ad "
+                         "mark and say whether a black, silent seam is there (a mark that "
+                         "isn't can cut film or leave ad). Takes seconds per file")
     ap.add_argument("--list-titles", action="store_true",
                     help="DVD: list the titles on the disc and stop")
     ap.add_argument("--title", default="auto", metavar="N",
@@ -1727,6 +1838,23 @@ def main():
     if args.output_name and not args.list_titles and len(items) + len(discs) > 1:
         sys.exit("error: --output-name needs exactly one file to come out")
     ok = True
+    if args.check_marks:
+        for disc in discs:
+            print(f"{dvd_name(disc)}: a disc has no ad marks to check")
+        rx = re.compile(opts.pattern, re.I)
+        for src, _rel in items:
+            try:
+                chapters, duration = get_chapters(src)
+                result = check_marks(src, chapters, lambda t: bool(rx.search(t)), duration)
+            except ProcessingError as e:
+                print(f"{src.name}: failed: {e}", file=sys.stderr)
+                ok = False
+                continue
+            level, text = marks_summary(result)
+            print(f"{src.name}: {text}")
+            for m in result:
+                print(f"  {describe_mark(m)}")
+        sys.exit(0 if ok else 1)
     for disc in discs:
         try:
             titles = dvd_scan(disc)

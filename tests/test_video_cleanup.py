@@ -146,6 +146,21 @@ def setUpModule():
                    .replace("START=16000", "START=16018"))
     ff("-i", str(WORK / "base.mp4"), "-i", str(off), "-map", "0", "-map_metadata", "1",
        "-map_chapters", "1", "-c", "copy", str(WORK / "offgrid.mp4"))
+    # like base.mp4 but with a black, silent second at each seam (9.5-10.5 s and 15.5-16.5 s),
+    # as a broadcast recording has; seams_early.mp4 marks the ad's start 4 s too early
+    gap = "between(t,9.5,10.5)+between(t,15.5,16.5)"
+    ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=40",
+       "-f", "lavfi", "-i", "sine=f=440:r=44100:d=40", "-i", str(meta),
+       "-vf", f"drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='{gap}'",
+       "-af", f"volume=0:enable='{gap}'",
+       "-map", "0:v", "-map", "1:a", "-map_metadata", "2", "-map_chapters", "2",
+       "-c:v", "libx264", "-preset", "ultrafast", "-g", "45", "-bf", "0", "-pix_fmt", "yuv420p",
+       "-c:a", "aac", "-b:a", "96k", str(WORK / "seams.mp4"))
+    early = WORK / "meta_early.txt"
+    early.write_text(meta.read_text().replace("END=10000", "END=6000")
+                     .replace("START=10000", "START=6000"))
+    ff("-i", str(WORK / "seams.mp4"), "-i", str(early), "-map", "0", "-map_metadata", "1",
+       "-map_chapters", "1", "-c", "copy", str(WORK / "seams_early.mp4"))
     # a picture of changing noise inside static grey margins: 80 px each side
     ff("-f", "lavfi", "-i", "color=black:s=480x360:r=30:d=8,noise=alls=100:allf=t,"
        "pad=640:360:80:0:color=0x303030", "-f", "lavfi", "-i", "sine=f=330:r=44100:d=8",
@@ -709,6 +724,53 @@ class PictureSubtitleCutting(unittest.TestCase):
                          ["tags"]["language"], "fra")
 
 
+class MarkCheck(unittest.TestCase):
+    """Comparing the ad marks with the picture and sound around them."""
+
+    def check(self, name):
+        chs, dur = vc.get_chapters(WORK / name)
+        return vc.check_marks(WORK / name, chs, lambda t: t == "Advertisement", dur)
+
+    def test_marks_at_black_silent_seams_are_confirmed(self):
+        result = self.check("seams.mp4")
+        self.assertEqual([(m["kind"], m["state"]) for m in result],
+                         [("start", "ok"), ("end", "ok")])
+        self.assertEqual(vc.marks_summary(result), ("ok", "marks confirmed"))
+
+    def test_a_mark_away_from_the_seam_is_flagged_with_the_seam_it_missed(self):
+        result = self.check("seams_early.mp4")
+        self.assertEqual([m["state"] for m in result], ["off", "ok"])
+        mid = sum(result[0]["seam"]) / 2
+        self.assertAlmostEqual(mid, 10.0, delta=0.6)
+        self.assertEqual(vc.marks_summary(result), ("check", "check 1 of 2 marks"))
+        self.assertIn("+4.0 s", vc.describe_mark(result[0]))
+
+    def test_a_file_without_seams_is_unverified_not_wrong(self):
+        result = self.check("base.mp4")
+        self.assertEqual({m["state"] for m in result}, {"none"})
+        self.assertEqual(vc.marks_summary(result)[0], "unverified")
+
+    def test_no_marks_means_nothing_to_check(self):
+        self.assertEqual(vc.marks_summary(vc.check_marks(WORK / "full.mp4", [], lambda t: False, 4)),
+                         ("none", "no ad marks"))
+
+    def test_a_file_without_sound_is_judged_by_black_frames(self):
+        silent = WORK / "seams_mute.mp4"
+        ff("-i", str(WORK / "seams.mp4"), "-an", "-c:v", "copy", str(silent))
+        self.assertEqual(len(vc.find_seams(silent, 0, 40)), 2)
+
+    def test_the_command_line_reports_and_cuts_nothing(self):
+        before = set(WORK.glob("*"))
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "video_cleanup.py"),
+                            "--check-marks", "seams_early.mp4"],
+                           capture_output=True, text=True, cwd=WORK)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("seams_early.mp4: check 1 of 2 marks", r.stdout)
+        self.assertIn("ad starts: the seam is +4.0 s", r.stdout)
+        self.assertIn("ad ends: confirmed", r.stdout)
+        self.assertEqual(set(WORK.glob("*")), before)
+
+
 class Helpers(unittest.TestCase):
     def test_ad_pattern(self):
         rx = re.compile(vc.DEFAULT_PATTERN, re.I)
@@ -1115,6 +1177,54 @@ class JobDialogs(unittest.TestCase):
         event = type("Event", (), {"state": state, "x": 5, "y": bbox[1] + 3})()
         self.app.row_clicked(event)
         return self.app.job_dialog
+
+    def marks_text(self, iid):
+        for _ in range(200):
+            self.root.update()
+            text = self.app.tree.set(iid, "marks")
+            if text and text != "checking…":
+                return text
+            time.sleep(0.05)
+        self.fail("the marks were not checked")
+
+    def test_each_row_shows_what_the_marks_check_found(self):
+        self.app.add_paths([WORK / "seams.mp4", WORK / "seams_early.mp4"])
+        ok, early = list(self.app.items)[2:]
+        self.assertEqual(self.marks_text(ok), "marks confirmed")
+        self.assertEqual(self.marks_text(early), "check 1 of 2 marks")
+        self.assertIn("warn", self.app.tree.item(early, "tags"))
+        self.assertNotIn("warn", self.app.tree.item(ok, "tags"))
+        self.assertEqual(self.marks_text(self.a), "can't verify the marks")
+        text, warn = self.app.marks_report(early)
+        self.assertTrue(warn)
+        self.assertIn("ad starts: the seam is +4.0 s", text)
+
+    def test_the_job_window_lists_the_marks_that_need_a_look(self):
+        self.app.add_paths([WORK / "seams_early.mp4"])
+        iid = list(self.app.items)[-1]
+        self.marks_text(iid)
+        dlg = self.click(iid)
+        found = []
+        def walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, self.tk.Label):
+                    found.append(c.cget("text"))
+                walk(c)
+        walk(dlg.win)
+        self.assertTrue(any("ad starts: the seam is +4.0 s" in t for t in found), found)
+
+    def test_a_row_keeping_ads_is_not_checked(self):
+        opts = dataclasses.replace(self.app.items[self.a]["opts"], remove_ads=False)
+        self.app.set_job_options(self.a, opts)
+        self.assertEqual(self.app.tree.set(self.a, "marks"), "")
+
+    def test_disc_rows_have_no_marks_check(self):
+        iid = self.app.tree.insert("", "end", values=("Disc", "DVD", "Queued"))
+        self.app.items[iid] = {"src": Path("disc"), "rel": Path("."), "title": 2,
+                               "opts": self.app.items[self.a]["opts"]}
+        self.app.queue_marks(iid)
+        self.assertEqual(self.app.marks_report(iid), ("", False))
+        self.assertEqual(self.app.tree.set(iid, "marks"), "")
 
     def test_a_click_opens_a_waiting_row_only(self):
         self.assertIsNone(self.click(self.a, state=0x1), "Shift-click only selects")

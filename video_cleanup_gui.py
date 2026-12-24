@@ -569,6 +569,12 @@ class JobDialog:
         app.button(foot, "Use the main window's options", self.use_main,
                    primary=False).pack(side=tk.RIGHT, padx=8)
 
+        report, warn = app.marks_report(iid)
+        if report:
+            outer, box = app.section(main, "Ad marks")
+            outer.pack(fill=tk.X, pady=(0, 8))
+            tk.Label(box, text=report, font=(ui, 10), fg=AMBER if warn else MUTED, bg="white",
+                     anchor="w", justify="left", wraplength=640).pack(fill=tk.X, padx=12, pady=8)
         outer, box = app.section(main, "Options for this job")
         outer.pack(fill=tk.X, pady=(0, 8))
         self.panel = OptionsPanel(app, box, dvd=dvd, on_preview=None if dvd else self.preview)
@@ -794,15 +800,17 @@ class App:
         wrap = tk.Frame(main, bg="white", highlightthickness=1, highlightbackground=BORDER)
         wrap.pack(fill=tk.BOTH, expand=True)
         self.list_frame = wrap
-        self.tree = ttk.Treeview(wrap, columns=("file", "options", "status"),
+        self.tree = ttk.Treeview(wrap, columns=("file", "options", "status", "marks"),
+                                 displaycolumns=("file", "options", "marks", "status"),
                                  show="headings", selectmode="extended", height=4)
-        for col, text, width in (("file", "File", 270), ("options", "Options", 300),
-                                 ("status", "Status", 260)):
+        for col, text, width in (("file", "File", 240), ("options", "Options", 260),
+                                 ("marks", "Ad marks", 170), ("status", "Status", 170)):
             self.tree.heading(col, text=text, anchor="w")
             self.tree.column(col, width=width, anchor="w", stretch=col != "options")
         self.tree.tag_configure("done", foreground=GREEN)
         self.tree.tag_configure("failed", foreground=RED)
         self.tree.tag_configure("skipped", foreground=MUTED)
+        self.tree.tag_configure("warn", foreground=AMBER)
         self.tree.pack(fill=tk.BOTH, expand=True)
         self.tree_sb = ThinScrollbar(wrap, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=self.tree_sb.set)
@@ -896,9 +904,101 @@ class App:
         self.panel.apply_capabilities(**self.caps)
         self.probe_hardware()
 
+    # ------------------------------------------------------------ checking the ad marks
+
+    def queue_marks(self, iid):
+        """Start checking the ad marks of a file row against its picture and sound (in the
+        background, one file at a time). The result shows in the row's "Ad marks" column."""
+        item = self.items.get(iid)
+        if item is None or item.get("title"):
+            return
+        item.pop("marks", None)
+        if not item["opts"].remove_ads:
+            self.show_marks(iid, "")
+            return
+        try:
+            st = Path(item["src"]).stat()
+        except OSError:
+            return
+        key = (str(item["src"]), st.st_size, int(st.st_mtime), item["opts"].pattern)
+        item["marks_key"] = key
+        if key in self.marks_cache:
+            self.marks_arrived(iid, key, self.marks_cache[key])
+            return
+        self.show_marks(iid, "checking…")
+        self.marks_jobs.put((iid, key))
+
+    def marks_worker(self):
+        """Background thread: checks one file at a time and hands the result to the window."""
+        while True:
+            iid, key = self.marks_jobs.get()
+            path, _size, _mtime, pattern = key
+            try:
+                rx = re.compile(pattern, re.I)
+                chapters, duration = video_cleanup.get_chapters(path)
+                result = video_cleanup.check_marks(path, chapters,
+                                                   lambda t: bool(rx.search(t)), duration)
+            except video_cleanup.Cancelled:
+                result = None                  # Stop now was pressed: leave the row unchecked
+            except (video_cleanup.ProcessingError, re.error, OSError, ValueError, KeyError):
+                result = "error"
+            self.marks_results.put((iid, key, result))
+
+    def poll_marks(self):
+        try:
+            while True:
+                self.marks_arrived(*self.marks_results.get_nowait())
+        except queue.Empty:
+            pass
+        self.root.after(300, self.poll_marks)
+
+    def marks_arrived(self, iid, key, result):
+        item = self.items.get(iid)
+        if item is None or not self.tree.exists(iid) or item.get("marks_key") != key:
+            return                             # the row was removed, or its options changed
+        if result is None:
+            self.show_marks(iid, "")
+            return
+        if result != "error":
+            self.marks_cache[key] = result
+        item["marks"] = result
+        if result == "error":
+            self.show_marks(iid, "can't check")
+        else:
+            level, text = video_cleanup.marks_summary(result)
+            self.show_marks(iid, text, warn=level == "check")
+
+    def show_marks(self, iid, text, warn=False):
+        self.tree.set(iid, "marks", text)
+        if self.is_pending(iid):
+            self.tree.item(iid, tags=("warn",) if warn else ())
+
+    def marks_report(self, iid):
+        """(text, warn) about the marks of a row, for its job window."""
+        item = self.items.get(iid)
+        if item is None or item.get("title"):
+            return "", False
+        result = item.get("marks")
+        if result is None:
+            return ("Not checked." if not item["opts"].remove_ads else
+                    "Still checking the marks against the picture and sound…"), False
+        if result == "error":
+            return "The marks could not be checked.", False
+        level, text = video_cleanup.marks_summary(result)
+        lines = [text[0].upper() + text[1:] + "."]
+        if level == "unverified":
+            lines.append("There is no black, silent gap near any mark, as when ads are joined "
+                         "without one, so the picture can't confirm them.")
+        lines += [video_cleanup.describe_mark(m) for m in result if m["state"] != "ok"]
+        return "\n".join(lines), level == "check"
+
     def probe_hardware(self):
         """Try the graphics card's encoder (about a second) without holding up the window."""
         self.hw_probe = queue.Queue()
+        self.marks_cache = {}                  # (path, size, mtime, pattern) -> check result
+        self.marks_jobs, self.marks_results = queue.Queue(), queue.Queue()
+        threading.Thread(target=self.marks_worker, daemon=True).start()
+        self.root.after(300, self.poll_marks)
         threading.Thread(target=lambda: self.hw_probe.put(
             bool(video_cleanup.hardware_encoders())), daemon=True).start()
         self.root.after(200, self.poll_hardware)
@@ -1059,6 +1159,8 @@ class App:
                                    "title": title}
                 if e.get("duration"):
                     self.items[iid]["duration"] = float(e["duration"])
+                if not failed:
+                    self.queue_marks(iid)
                 restored += 1
             except (KeyError, TypeError, ValueError):
                 missing += 1
@@ -1087,6 +1189,7 @@ class App:
             iid = self.tree.insert("", "end", values=(
                 src.name, self.describe(opts, recursive and rel != Path(".")), "Queued"))
             self.items[iid] = {"src": src, "rel": rel, "opts": replace(opts)}
+            self.queue_marks(iid)
             added += 1
         self.log_line(f"Added {added} file(s)" + (f" ({len(found) - added} already queued)"
                                                   if added < len(found) else ""))
@@ -1282,6 +1385,8 @@ class App:
     def set_job_options(self, iid, opts):
         """Store new options for a waiting item and show them in its row."""
         item = self.items[iid]
+        recheck = (opts.remove_ads, opts.pattern) != (item["opts"].remove_ads,
+                                                      item["opts"].pattern)
         item["opts"] = opts
         old = self.tree.set(iid, "options")
         text = self.describe_dvd(opts) if item.get("title") else \
@@ -1291,6 +1396,8 @@ class App:
                                               subtitles=opts.subtitles)
             text += f"{self.NAME_MARK}{opts.output_name}.{ext}"
         self.tree.set(iid, "options", text)
+        if recheck:
+            self.queue_marks(iid)
         self.save_batch()
 
     def on_select(self, _event=None):
@@ -1384,7 +1491,8 @@ class App:
                 return
         self.save_settings()
         for iid in todo:
-            self.tree.item(iid, tags=())
+            self.tree.item(iid, tags=("warn",) if self.tree.set(iid, "marks").startswith("check")
+                           else ())
             self.tree.set(iid, "status", "Queued")
         self.counts = {"done": 0, "skipped": 0, "failed": 0}
         self.batch_size = len(todo)

@@ -80,6 +80,23 @@ original is never modified.
 Files are only changed if they contain an advertisement chapter (or you ask for
 `--skip-start` / `--skip-end`). Otherwise they are skipped with a message.
 
+### Checking the marks
+
+A mark can be in the wrong place: if one is a few seconds early, the cut removes the end of the
+film. `--check-marks` (and the **Ad marks** column in the window) looks at the picture and sound
+within 30 seconds of each place where an ad starts or ends. Between a film and its ads a
+broadcast recording usually has a stretch where the picture is black and the sound silent. A
+mark at one of those is **confirmed**; a mark that has one a few seconds away is **flagged**,
+and the message says how far away and where. It takes a few seconds per file and cuts nothing.
+
+- *marks confirmed*, *3 of 5 marks confirmed*: every mark that could be judged has a seam.
+- *check 2 of 7 marks*: those marks sit away from a seam. Click the row to see which.
+- *can't verify the marks*: there is no black, silent gap anywhere near the marks, which is
+  common when ads are joined to a streamed film without one. The picture says nothing, so
+  there is no warning; trust the marks as before.
+
+This is a warning only. Nothing is changed or skipped because of it.
+
 ### Output names
 
 `<name> (no ads).mp4`, or `<name> (trimmed).mp4` when no ad was removed (only a
@@ -113,6 +130,7 @@ skipped.
 |---|---|
 | `-o`, `--output-dir DIR` | Write results to `DIR` (created if needed). Default: beside each input. With `-r`, the subfolder layout is mirrored under `DIR`. |
 | `-r`, `--recursive` | Also process video files in subfolders of any folder given. |
+| `--check-marks` | Don't cut anything: report whether the picture and sound confirm each ad mark (see *Checking the marks*). |
 | `--format mp4\|mkv\|auto` | Output file type (default `mp4`). `mkv` keeps DVD and Blu-ray **picture subtitles** and copies DTS audio; `auto` gives an `.mkv` for an `.mkv` input and an `.mp4` for anything else. See *Output format* below. |
 | `--subtitles` | Carry subtitles into the output, re-timed to match the cuts (picture subtitles need `--format mkv`). Each track keeps its language, name and its default, forced and hearing-impaired flags. |
 | `--skip-start SEC` | Drop the first ~`SEC` seconds (e.g. a banner), cutting at the **nearest keyframe**. |
@@ -317,7 +335,8 @@ python3 video_cleanup_gui.py
    shows a frame with the crop outlined), re-encode the whole video, max height, codec
    (H.264 / H.265), preset, and quality (CRF). Crop, scaling and H.265 re-encode the whole
    video, and the list then shows its progress.
-2. Click **Add files…** or **Add folder…**. (For a DVD, click **Add DVD…**, choose the
+2. Click **Add files…** or **Add folder…**. Each file's ad marks are checked in the background
+   (the **Ad marks** column, amber when a mark looks wrong; click the row for details). (For a DVD, click **Add DVD…**, choose the
    image or folder, and pick the titles, audio track and deinterlacing in the window that
    lists them; each title becomes one item. Crop preview is not available for DVD titles, but
    Auto-detect works.) The chosen items are added to the batch list

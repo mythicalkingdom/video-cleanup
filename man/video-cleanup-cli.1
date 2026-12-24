@@ -159,6 +159,15 @@ Lower is better and bigger; each step of about 6 roughly halves or doubles the f
 Without this option a whole H.264 video is encoded at 18 (near-lossless), a whole H.265
 video at 22 (which looks about the same), and the short stretches next to cuts at 14.
 .TP
+.B \-\-check\-marks
+Don't cut anything.
+For each file, look at the picture and sound within 30 seconds of each place where an ad
+starts or ends and report whether a black, silent seam is there.
+A mark with a seam a few seconds away may cut film or leave some ad; the report says how far.
+A file with no seam near any mark is reported as unverifiable, which is common for streamed
+files.
+Takes a few seconds per file.
+.TP
 .BI \-\-format " FORMAT"
 Output file type:
 .B mp4
