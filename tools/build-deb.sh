@@ -2,7 +2,7 @@
 # Build a Debian/Ubuntu package: dist/video-cleanup_<version>_all.deb
 #
 #   tools/build-deb.sh            # version taken from __version__ in video_cleanup.py
-#   tools/build-deb.sh 1.6.0      # or give it
+#   tools/build-deb.sh 1.7.0      # or give it
 #
 # Needs dpkg-deb (and fakeroot, if you are not root). Installs the two scripts under
 # /usr/lib/video-cleanup, the commands `video-cleanup` (GUI) and `video-cleanup-cli`,

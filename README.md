@@ -53,7 +53,7 @@ release; the workflow can also be started by hand from the Actions tab.
 Debian, Ubuntu and derivatives can install the `.deb` from the releases page:
 
 ```
-sudo apt install ./video-cleanup_1.6.0_all.deb
+sudo apt install ./video-cleanup_1.7.0_all.deb
 ```
 
 It pulls in Python 3, Tk and ffmpeg (and recommends `tkdnd`, for drag and drop), adds a "Video Cleanup" menu entry, and installs two
@@ -507,7 +507,7 @@ when it is missing. A workflow runs them on every push.
 
 The version is set in one place: `__version__` in `video_cleanup.py`. It is shown under the
 title in the window, printed by `video-cleanup-cli --version`, and used for the installer and
-the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.6.0`) and
+the `.deb`. To release: change it, commit, then tag `v<version>` (for example `v1.7.0`) and
 push the tag. The release workflow builds the Windows exe and installer and the `.deb`, and
 fails if the tag and `__version__` differ.
 Also run `tools/build-deb.sh` to build the same `.deb` locally in `dist/`.
